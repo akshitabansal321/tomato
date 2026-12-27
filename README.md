@@ -28,6 +28,7 @@ Chaos check (fails each provider in turn): `.venv/bin/python -m scripts.chaos`
 Breaker state: `curl localhost:8000/healthz`
 Dashboard: http://localhost:8000/dashboard (demo traffic: `.venv/bin/python -m scripts.traffic`)
 Prompt and eval demo: `.venv/bin/python -m scripts.eval_demo`
+Refund agent demo: `.venv/bin/python -m scripts.refund_agent`
 Separate eval worker (optional): `EVAL_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.evals`
 Separate trace worker (optional): `TRACE_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.trace_worker`
 Run tests: `.venv/bin/pytest -q`

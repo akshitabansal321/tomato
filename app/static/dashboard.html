@@ -100,7 +100,8 @@ async function load() {
     kpi("Gateway overhead p95", formatMs(metrics.gateway_overhead.p95_ms), "provider time excluded") +
     kpi("Error rate", formatPercent(metrics.error_rate), `4xx rejected ${formatPercent(metrics.rejected_rate)}`) +
     kpi("Spend", formatInr(metrics.spend_inr), "at list price") +
-    kpi("Fallback rate", formatPercent(metrics.fallback_rate), `cache hits ${formatPercent(metrics.cache_hit_rate)}`) +
+    kpi("Fallback rate", formatPercent(metrics.fallback_rate), "") +
+    kpi("Cache hit rate", formatPercent(metrics.cache_hit_rate), "semantic cache") +
     kpi("Trace queue lag", metrics.pipeline.queue_lag ?? "–", `dropped ${metrics.pipeline.dropped}`);
 
   const labels = metrics.series.map(point => new Date(point.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));

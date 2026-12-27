@@ -55,6 +55,13 @@ class Settings(BaseSettings):
     eval_poll_s: float = 2.0
     eval_stale_after_s: float = 300.0     # a running eval with no heartbeat this long is re-claimed
 
+    # Semantic cache (M4)
+    semantic_cache_enabled: bool = False
+    semantic_cache_similarity_threshold: float = 0.92   # cosine similarity required for a hit
+    semantic_cache_ttl_seconds: int = 3600              # entries expire after this many seconds
+    semantic_cache_max_entries_per_team: int = 2000     # oldest entries evicted beyond this
+    semantic_cache_embedding_model: str = "nomic-embed-text-v1_5"  # Groq embedding model
+
     # Guardrails (M5)
     pii_redaction: bool = True
 

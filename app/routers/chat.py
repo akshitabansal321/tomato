@@ -18,6 +18,8 @@ from app.limits import INR_EXCEEDED, RPM_EXCEEDED, Decision
 from app.prompts import PromptError, apply_prompt, parse_prompt_reference
 from app.providers.base import Provider, ProviderError
 from app.routing import candidates, parse_chaos
+from app.semantic_cache import (
+    build_cache_lookup_key, extract_user_query_text, is_cache_eligible)
 from app.tasks import spawn
 from app.tracing import TraceCtx
 from app.usage import Usage, estimate_prompt_tokens, from_provider, requested_completion_tokens
@@ -191,6 +193,45 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
         candidate_models = candidate_models[:1]
     chaos = parse_chaos(x_tomato_chaos)
     schema = output_schema(body)
+
+    # Semantic cache: check before limits so a hit costs nothing and doesn't count toward RPM
+    semantic_cache = app_state.semantic_cache
+    cache_context_key = None
+    cache_query_text = None
+    if semantic_cache is not None and is_cache_eligible(body):
+        system_prompt_text = next(
+            (message.get("content") for message in body.get("messages", []) if message.get("role") == "system"),
+            None,
+        )
+        prompt_name_and_version = (
+            f"{trace.record.prompt_name}@{trace.record.prompt_version}"
+            if trace.record.prompt_name else None
+        )
+        cache_context_key = build_cache_lookup_key(
+            team_id=principal.team_id,
+            model=str(body.get("model") or ""),
+            system_prompt=system_prompt_text,
+            prompt_name_and_version=prompt_name_and_version,
+        )
+        cache_query_text = extract_user_query_text(body.get("messages", []))
+        cached_completion = await semantic_cache.lookup(
+            team_id=principal.team_id,
+            context_key=cache_context_key,
+            query_text=cache_query_text,
+        )
+        if cached_completion is not None:
+            trace.set(cache_hit=True, status=200, provider="cache", model=cached_completion.get("model"))
+            base_headers["x-tomato-cache"] = "hit"
+            stream = bool(body.get("stream"))
+            want_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+            if not stream:
+                return JSONResponse(cached_completion, headers={**base_headers, "x-tomato-cost-inr": "0"})
+            return StreamingResponse(
+                _replay_as_stream(cached_completion, want_usage),
+                media_type="text/event-stream",
+                headers={**base_headers, "Cache-Control": "no-cache"},
+            )
+
     stream = bool(body.get("stream"))
     want_usage = bool((body.get("stream_options") or {}).get("include_usage"))
     # Schema output must be validated before the client sees it, so the upstream call is buffered
@@ -294,6 +335,15 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
         headers["x-tomato-usage-source"] = usage.source
         if schema_state:
             headers["x-tomato-schema"] = schema_state
+        # Store in semantic cache if eligible and no tool calls in the response
+        if (semantic_cache is not None and cache_context_key is not None
+                and cache_query_text is not None and not message.get("tool_calls")):
+            spawn(semantic_cache.store(
+                team_id=principal.team_id,
+                context_key=cache_context_key,
+                query_text=cache_query_text,
+                completion=result,
+            ))
         if not stream:
             return JSONResponse(result, headers=headers)
         return StreamingResponse(_replay_as_stream(result, want_usage), media_type="text/event-stream",

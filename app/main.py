@@ -18,6 +18,7 @@ from app.providers.registry import build_registry
 from app.evals import EvalWorker
 from app.prompts import PromptCache
 from app.routers import chat, eval_hooks, observability, prompts
+from app.semantic_cache import SemanticCache
 from app.tasks import drain
 from app.trace_worker import TraceWorker
 from app.tracing import MemoryQueue, RedisStreamQueue
@@ -65,6 +66,16 @@ async def lifespan(app: FastAPI):
                    if app.state.trace_worker and settings.trace_worker_autostart else None)
 
     app.state.prompt_cache = PromptCache(settings.prompt_cache_ttl_s)
+    app.state.semantic_cache = (
+        SemanticCache(
+            redis=redis,
+            http_client=client,
+            embedding_model=settings.semantic_cache_embedding_model,
+            similarity_threshold=settings.semantic_cache_similarity_threshold,
+            ttl_seconds=settings.semantic_cache_ttl_seconds,
+            max_entries_per_team=settings.semantic_cache_max_entries_per_team,
+        ) if settings.semantic_cache_enabled and redis is not None else None
+    )
     app.state.eval_worker = EvalWorker(app, settings) if settings.eval_worker_inprocess else None
     eval_task = (asyncio.create_task(app.state.eval_worker.run())
                  if app.state.eval_worker and settings.eval_worker_autostart else None)
