@@ -93,7 +93,7 @@ Code: `app/executor.py`, `app/breaker.py`.
 | Upstream result | Retry same model | Fall back | Counts toward breaker |
 |---|---|---|---|
 | 5xx, timeout, no first token in time | yes, once, with jittered exponential backoff | yes | yes |
-| 429 | no, a rate limit won't clear in milliseconds | yes | yes |
+| 429 | no, a rate limit won't clear in milliseconds | yes | no: providers rate-limit per model, so a busy model shouldn't take its siblings offline. The upstream `Retry-After` is passed on. |
 | 401 / 403 (bad provider key) | no | yes, and skips that provider's other models | yes |
 | 404 (unknown model) | no | yes | no, it's one model, not the provider |
 | 400 / 422 | no | no, returned to the caller | no |
@@ -101,7 +101,7 @@ Code: `app/executor.py`, `app/breaker.py`.
 
 Chaos failures don't count toward the breaker. Otherwise a grader's chaos test would open the breaker for every other team's real traffic.
 
-Caps: at most `MAX_ATTEMPTS` (6) attempts per request and `REQUEST_DEADLINE_S` (60 s) in total. If every candidate fails, the gateway returns 503 `all_providers_failed`, or 429 with `Retry-After` if every attempt was rate limited. The error message lists each attempt.
+Caps: at most `MAX_ATTEMPTS` (6) attempts per request and `REQUEST_DEADLINE_S` (60 s) in total. If every candidate fails, the gateway returns 503 `all_providers_failed`, or 429 if every attempt was rate limited. That 429's `Retry-After` is the shortest wait any provider asked for. The error message lists each attempt.
 
 **Circuit breaker, one per provider.**
 - *Closed → open:* after `BREAKER_THRESHOLD` (3) failures within `BREAKER_WINDOW_S` (60 s). A success resets the count.
@@ -259,12 +259,13 @@ curl -XPOST localhost:8000/api/prompts/refund-triage/promote -H "Authorization: 
 1. `POST /api/datasets` takes `{"name", "cases": [{"variables", "expected"}]}`. Datasets are immutable, so a re-run always measures the same thing.
 2. `POST /api/evals` takes `{"prompt", "versions": [1, 2], "models": ["m1", "m2"], "dataset", "scorer"}`. The run is queued and the response returns immediately.
 3. The **eval worker** claims the run with a compare-and-set update, so two workers never take the same run. It then runs every case × version × model combination with limited concurrency (`EVAL_CONCURRENCY`).
-4. `GET /api/evals/{id}` returns the comparison report. There is one row per version and model, with accuracy, p50 and p95 latency, total and average ₹ cost, average tokens and errors. Rows are ranked by accuracy, then cost, then p95. The `recommendation` is the top row, and per-case results link to their trace ids.
+4. `GET /api/evals/{id}` returns the comparison report. There is one row per version and model, with `accuracy` (errors count as wrong), `accuracy_answered` (errors excluded), p50 and p95 latency, total and average ₹ cost, average tokens and errors. Rows are ranked by accuracy, then cost, then p95. The `recommendation` is the top row, and per-case results link to their trace ids.
 
 **How the eval worker runs calls.**
 - **Through the gateway:** each eval call is a real `/v1/chat/completions` request, made in-process with a key that exists only in memory. Guardrails, budgets, accounting and tracing all apply. Traces are grouped under `X-Tomato-Session: eval:<run id>`.
 - **No fallback:** eval calls send `X-Tomato-Fallback: off`, so a failing model is recorded as an error instead of being quietly answered by another model. Any client can use that header.
-- **Free-tier limits:** a 429 is retried after `Retry-After` instead of being scored as a wrong answer.
+- **Free-tier limits:** a 429 is retried, up to 4 times, after the `Retry-After` the provider sent, instead of being scored as a wrong answer. An empty output, usually a reasoning model that used all of `max_tokens` thinking, is reported as an error that names `finish_reason`.
+- **Reasoning models:** give gpt-oss and Gemini 2.5 a few hundred `max_tokens` or more. Versions can set `reasoning_effort`.
 - **Crash recovery:** results are saved per call, and the worker sends a heartbeat. If a worker dies, a run with no heartbeat for `EVAL_STALE_AFTER_S` is claimed again and resumes with only the calls that are still missing.
 - **Where the worker runs:** inside the gateway process by default, or as its own process with `python -m app.evals`.
 

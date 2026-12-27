@@ -12,7 +12,7 @@ from app.models import Prompt, PromptVersion
 VARIABLE_PATTERN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PROMPT_NAME_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,119}$")
 ALLOWED_PARAMETERS = {"temperature", "top_p", "max_tokens", "max_completion_tokens", "response_format",
-                      "tools", "tool_choice", "stop", "seed"}
+                      "tools", "tool_choice", "stop", "seed", "reasoning_effort"}
 
 
 class PromptError(ValueError):

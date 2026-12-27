@@ -10,6 +10,7 @@ Per candidate:
   - 400 / 422: returned to the caller, another provider would reject it too
 """
 import asyncio
+import math
 import random
 import time
 from dataclasses import asdict, dataclass
@@ -58,6 +59,7 @@ async def execute(registry: Registry, breaker: CircuitBreaker, settings: Setting
     down: set[str] = set()          # providers that failed provider-wide during this request
     tries = 0
     last_error: ProviderError | None = None
+    retry_after_hints: list[float | None] = []   # upstream Retry-After values from 429s
 
     for model in order:
         breaker_state = states[model.provider]
@@ -71,7 +73,7 @@ async def execute(registry: Registry, breaker: CircuitBreaker, settings: Setting
 
         for attempt_number in range(settings.retries_per_candidate + 1):
             if tries >= settings.max_attempts or time.monotonic() - started > settings.request_deadline_s:
-                return _give_up(attempts, last_error)
+                return _give_up(attempts, last_error, retry_after_hints)
             if attempt_number:
                 await asyncio.sleep(backoff_s(attempt_number, settings.backoff_base_ms, settings.backoff_cap_ms))
             tries += 1
@@ -89,6 +91,8 @@ async def execute(registry: Registry, breaker: CircuitBreaker, settings: Setting
                 return result, model, attempts, breaker_state
 
             last_error = failure
+            if failure.status == 429:
+                retry_after_hints.append(failure.retry_after_s)
             attempts.append(Attempt(model.provider, model.model, False, failure.status, failure.message[:300],
                                     int((time.perf_counter() - attempt_started) * 1000), note))
             if failure.provider_down:
@@ -104,16 +108,20 @@ async def execute(registry: Registry, breaker: CircuitBreaker, settings: Setting
         if failure and (failure.retryable or failure.status in (401, 403)):
             down.add(model.provider)
 
-    return _give_up(attempts, last_error)
+    return _give_up(attempts, last_error, retry_after_hints)
 
 
-def _give_up(attempts: list[Attempt], last_error: ProviderError | None):
+def _give_up(attempts: list[Attempt], last_error: ProviderError | None, retry_after_hints: list | None = None):
+    retry_after_hints = retry_after_hints or []
     summary = "; ".join(f"{attempt.provider}/{attempt.model}: {attempt.status} {attempt.note or attempt.error or ''}".strip()
                         for attempt in attempts) or "no candidates"
     real_attempts = [attempt for attempt in attempts if attempt.note != "chaos"]
     if real_attempts and all(attempt.status == 429 for attempt in real_attempts):
+        upstream_waits = [wait for wait in retry_after_hints if wait is not None]
+        retry_after_s = max(1, math.ceil(min(upstream_waits))) if upstream_waits else 5
         error = openai_error(429, f"All providers are rate limited. Tried: {summary}",
-                             "upstream_rate_limited", "rate_limit_error", headers={"Retry-After": "5"})
+                             "upstream_rate_limited", "rate_limit_error",
+                             headers={"Retry-After": str(retry_after_s)})
     else:
         error = openai_error(503, f"All providers failed. Tried: {summary}", "all_providers_failed")
     error.attempts = attempts  # recorded in the trace

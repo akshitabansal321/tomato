@@ -26,7 +26,7 @@ from app.routers.observability import pct
 
 log = logging.getLogger("tomato.evals")
 SCORERS = ("auto", "exact", "contains", "regex", "json_fields")
-RATE_LIMIT_RETRIES = 2
+RATE_LIMIT_RETRIES = 4
 
 
 # ---------- scoring ----------
@@ -83,7 +83,10 @@ def summarize_results(results: list[EvalResult]) -> list[dict]:
         rows.append({
             "version": version, "model": model, "cases": len(group_results),
             "errors": len(group_results) - len(successful),
+            # Errors (rate limits, timeouts) count as wrong here; accuracy_answered excludes them
             "accuracy": round(sum(result.score for result in group_results) / len(group_results), 4),
+            "accuracy_answered": (round(sum(result.score for result in successful) / len(successful), 4)
+                                  if successful else None),
             "p50_latency_ms": pct(latencies, 50), "p95_latency_ms": pct(latencies, 95),
             "total_cost_inr": round(total_cost, 8),
             "avg_cost_inr": round(total_cost / len(group_results), 8),
@@ -207,7 +210,7 @@ class EvalWorker:
             result.latency_ms = round((time.perf_counter() - started) * 1000, 2)
             # Free tiers rate-limit hard: wait and retry instead of scoring a 429 as a wrong answer
             if response.status_code == 429 and attempt_number < RATE_LIMIT_RETRIES:
-                await asyncio.sleep(min(30, int(response.headers.get("retry-after", "5"))))
+                await asyncio.sleep(min(60, float(response.headers.get("retry-after", "5"))))
                 continue
             break
 
@@ -220,13 +223,19 @@ class EvalWorker:
             return result
 
         completion = response.json()
-        message = (completion.get("choices") or [{}])[0].get("message") or {}
+        first_choice = (completion.get("choices") or [{}])[0]
+        message = first_choice.get("message") or {}
         result.output = message.get("content")
         if result.output is None and message.get("tool_calls"):
             result.output = str(message["tool_calls"])
         result.served_by = f"{response.headers.get('x-tomato-provider')}/{response.headers.get('x-tomato-model')}"
         result.cost_inr = float(response.headers.get("x-tomato-cost-inr", 0))
         result.total_tokens = int((completion.get("usage") or {}).get("total_tokens", 0))
+        if not (result.output or "").strip():
+            # Usually a reasoning model that spent max_tokens thinking. Report it, don't score it as wrong.
+            result.error = f"empty output (finish_reason={first_choice.get('finish_reason')}); raise max_tokens"
+            result.score = 0.0
+            return result
         result.score = score_output(run.scorer, result.output, case.expected)
         return result
 

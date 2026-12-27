@@ -115,6 +115,24 @@ async def test_all_429_returns_429(client, api_key):
     assert response.json()["error"]["type"] == "rate_limit_error"
 
 
+async def test_429s_do_not_open_the_breaker(client, api_key):
+    install("mock", [], then=429)
+    for _ in range(5):
+        assert (await chat(client, api_key)).headers["x-tomato-provider"] == "mock-b"
+    assert (await breakers(client))["mock"]["state"] == "closed"
+
+
+async def test_upstream_retry_after_is_passed_to_client(client, api_key):
+    class RateLimited(MockProvider):
+        async def complete(self, body):
+            raise ProviderError(429, "slow down", retry_after_s=12.3)
+
+    app.state.registry.providers["mock"] = RateLimited("mock", ["mock-fast"])
+    app.state.registry.providers["mock-b"] = RateLimited("mock-b", ["mock-smart"])
+    response = await chat(client, api_key)
+    assert response.status_code == 429 and response.headers["retry-after"] == "13"
+
+
 async def test_400_is_not_retried_or_fallen_back(client, api_key):
     primary_provider = install("mock", [400])
     secondary_provider = install("mock-b", [])

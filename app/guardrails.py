@@ -59,18 +59,25 @@ class RedactingFilter(logging.Filter):
     """Safety net: masks PII in every log line, whatever logged it."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            message = record.getMessage()
-        except Exception:
-            return True
-        record.msg, record.args = redact_text(message), None
+        # Redact msg and each arg in place. Keeping args as a tuple matters: uvicorn's access
+        # formatter unpacks record.args, so replacing them with () or None breaks access logs.
+        if isinstance(record.msg, str):
+            record.msg = redact_text(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(redact_text(argument) if isinstance(argument, str) else argument
+                                for argument in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {name: redact_text(value) if isinstance(value, str) else value
+                           for name, value in record.args.items()}
         return True
 
 
 def install_log_redaction() -> None:
     redacting_filter = RedactingFilter()
     for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
-        for handler in logging.getLogger(name).handlers:
+        logger = logging.getLogger(name)
+        logger.addFilter(redacting_filter)
+        for handler in logger.handlers:
             handler.addFilter(redacting_filter)
 
 

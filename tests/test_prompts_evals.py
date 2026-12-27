@@ -75,6 +75,17 @@ async def chat_with_prompt(client, api_key, prompt, **extra):
     return response
 
 
+async def run_until_finished(run_id: str) -> None:
+    """Other tests may leave queued runs behind; keep working until this one is finished."""
+    for _ in range(20):
+        async with SessionLocal() as session:
+            eval_run = await session.get(EvalRun, run_id)
+        if eval_run.status in ("done", "failed") and eval_run.summary is not None:
+            return
+        await app.state.eval_worker.run_once()
+    raise AssertionError(f"eval run {run_id} did not finish")
+
+
 # ---------- registry ----------
 
 @pytest.mark.asyncio
@@ -223,7 +234,7 @@ async def test_eval_run_compares_versions_and_models(client):
     install_triage_mocks()
     api_key = await new_key(client)
     run_id = await setup_eval(client, api_key)
-    assert await app.state.eval_worker.run_once() is True
+    await run_until_finished(run_id)
     report = (await client.get(f"/api/evals/{run_id}", headers=auth(api_key))).json()
     assert report["status"] == "done" and report["progress"] == "12/12"
 
@@ -274,7 +285,7 @@ async def test_eval_does_not_fall_back_to_other_models(client):
     app.state.registry.providers["mock-b"] = Down("mock-b", ["mock-smart"])
     run_id = (await client.post("/api/evals", headers=auth(api_key), json={
         "prompt": "refund-triage", "versions": [1], "models": ["mock-smart"], "dataset": "one"})).json()["id"]
-    await app.state.eval_worker.run_once()
+    await run_until_finished(run_id)
     report = (await client.get(f"/api/evals/{run_id}", headers=auth(api_key))).json()
     [result] = report["results"]
     assert result["error"].startswith("503") and result["score"] == 0  # measured, not hidden by fallback
@@ -287,7 +298,7 @@ async def test_crashed_run_resumes_without_redoing_finished_jobs(client):
     api_key = await new_key(client)
     run_id = await setup_eval(client, api_key)
     worker = app.state.eval_worker
-    await worker.run_once()
+    await run_until_finished(run_id)
     # Simulate a crash halfway: drop half the results and mark the run as running with an old heartbeat
     async with SessionLocal() as session:
         results = (await session.scalars(select(EvalResult).where(EvalResult.run_id == run_id))).all()
@@ -298,7 +309,7 @@ async def test_crashed_run_resumes_without_redoing_finished_jobs(client):
             heartbeat_at=datetime.now(timezone.utc) - timedelta(hours=1)))
         await session.commit()
     calls_before = len(cheap_model.bodies) + len(smart_model.bodies)
-    assert await worker.run_once() is True
+    await run_until_finished(run_id)
     assert len(cheap_model.bodies) + len(smart_model.bodies) - calls_before == 6  # only the missing jobs
     report = (await client.get(f"/api/evals/{run_id}", headers=auth(api_key))).json()
     assert report["status"] == "done" and len(report["results"]) == 12
@@ -330,6 +341,28 @@ async def test_eval_validation(client):
     other_team_key = await new_key(client)
     run_id = (await client.post("/api/evals", headers=auth(api_key), json=base)).json()["id"]
     assert (await client.get(f"/api/evals/{run_id}", headers=auth(other_team_key))).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_empty_output_is_reported_not_scored_as_wrong(client):
+    api_key = await new_key(client)
+    await add_version(client, api_key)
+    await client.post("/api/datasets", headers=auth(api_key), json={"name": "one-case", "cases": CASES[:1]})
+
+    class ThinksTooLong(MockProvider):
+        async def complete(self, body):
+            response = await super().complete(body)
+            response["choices"][0]["message"]["content"] = ""
+            response["choices"][0]["finish_reason"] = "length"
+            return response
+
+    app.state.registry.providers["mock"] = ThinksTooLong("mock", ["mock-fast"])
+    run_id = (await client.post("/api/evals", headers=auth(api_key), json={
+        "prompt": "refund-triage", "versions": [1], "models": ["mock-fast"], "dataset": "one-case"})).json()["id"]
+    await run_until_finished(run_id)
+    report = (await client.get(f"/api/evals/{run_id}", headers=auth(api_key))).json()
+    assert "finish_reason=length" in report["results"][0]["error"]
+    assert report["summary"][0]["errors"] == 1
 
 
 # ---------- scorers ----------

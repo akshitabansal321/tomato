@@ -3,10 +3,11 @@ from typing import AsyncIterator
 
 
 class ProviderError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, retry_after_s: float | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.retry_after_s = retry_after_s  # from the upstream Retry-After header, on 429s
 
     @property
     def retryable(self) -> bool:
@@ -21,9 +22,10 @@ class ProviderError(Exception):
 
     @property
     def provider_down(self) -> bool:
-        """Signals the whole provider is unhealthy, not just one model.
-        Counts toward the circuit breaker. 404 (unknown model) does not."""
-        return self.retryable or self.status in (401, 403, 429)
+        """Signals the whole provider is unhealthy, not just one model. Counts toward the
+        circuit breaker. 404 (unknown model) and 429 do not: providers rate-limit per model
+        and say when to retry, so one busy model must not take its siblings offline."""
+        return self.retryable or self.status in (401, 403)
 
 
 class Provider(ABC):

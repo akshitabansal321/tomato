@@ -27,12 +27,17 @@ class OpenAICompatProvider(Provider):
         return {field: value for field, value in body.items() if field not in dropped_fields}
 
     @staticmethod
-    def _error(status_code: int, text: str) -> ProviderError:
+    def _error(status_code: int, text: str, headers=None) -> ProviderError:
         try:
             message = json.loads(text).get("error", {}).get("message") or text
         except (ValueError, AttributeError):
             message = text
-        return ProviderError(status_code, str(message)[:500])
+        retry_after_s = None
+        try:
+            retry_after_s = float((headers or {}).get("retry-after"))
+        except (TypeError, ValueError):
+            pass
+        return ProviderError(status_code, str(message)[:500], retry_after_s)
 
     async def complete(self, body: dict) -> dict:
         try:
@@ -42,7 +47,7 @@ class OpenAICompatProvider(Provider):
         except httpx.HTTPError as error:
             raise ProviderError(502, f"{self.name} connection error: {error}") from error
         if response.status_code >= 400:
-            raise self._error(response.status_code, response.text)
+            raise self._error(response.status_code, response.text, response.headers)
         return response.json()
 
     async def stream(self, body: dict) -> AsyncIterator[dict]:
@@ -51,7 +56,8 @@ class OpenAICompatProvider(Provider):
         try:
             async with self._client.stream("POST", self._url, json=payload, headers=self._headers) as response:
                 if response.status_code >= 400:
-                    raise self._error(response.status_code, (await response.aread()).decode(errors="replace"))
+                    raise self._error(response.status_code, (await response.aread()).decode(errors="replace"),
+                                      response.headers)
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
