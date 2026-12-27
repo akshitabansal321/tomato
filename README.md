@@ -14,7 +14,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 6 | M6 prompt registry, eval datasets, background eval runner, promotion | Done |
 | 7 | M4 semantic cache, M8 refund agent | Done |
 | 8 | Deployment files (Dockerfile, render.yaml), deployment verification script | Done, not yet deployed |
-| 9 | Load test (G2), admin UI (G1), bonus | Next |
+| 9 | MCP server (natural language queries over the platform) | Done |
+| 10 | Load test (G2), admin UI (G1), G3 shadow traffic | Next |
 
 ## Run locally (no Docker needed)
 
@@ -31,6 +32,7 @@ Breaker state: `curl localhost:8000/healthz`
 Dashboard: http://localhost:8000/dashboard (demo traffic: `.venv/bin/python -m scripts.traffic`)
 Prompt and eval demo: `.venv/bin/python -m scripts.eval_demo`
 Refund agent demo: `.venv/bin/python -m scripts.refund_agent`
+MCP server (natural language queries over the gateway): `.venv/bin/python -m scripts.mcp_server`
 Embedding check (model name, sample similarities): `.venv/bin/python -m scripts.check_embeddings`
 Separate eval worker (optional): `EVAL_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.evals`
 Separate trace worker (optional): `TRACE_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.trace_worker`
@@ -313,6 +315,50 @@ Code: `app/semantic_cache.py`, hooked into `app/routers/chat.py`.
 | `SEMANTIC_CACHE_MAX_ENTRIES_PER_CONTEXT` | `500` |
 | `SEMANTIC_CACHE_EMBEDDER` | `auto` (`gemini`, `local`) |
 | `SEMANTIC_CACHE_EMBEDDING_MODEL` | `gemini-embedding-001` |
+
+## MCP Server (Bonus)
+
+Code: `scripts/mcp_server.py`.
+
+An MCP (Model Context Protocol) server that exposes Tomato gateway analytics as tools. Any MCP-compatible client (Claude Desktop, Cursor, etc.) can query the platform in natural language: *"which team spent the most yesterday?"*, *"what is the error rate?"*, *"show me recent traces for the refund agent"*.
+
+```
+Claude Desktop / MCP Client
+        ↓  MCP protocol (stdio)
+  scripts/mcp_server.py
+        ↓  HTTP
+  Tomato Gateway  /api/metrics, /api/traces
+```
+
+**Tools exposed:**
+
+| Tool | What it answers |
+|---|---|
+| `get_top_spending_team` | Which team spent the most? Ranked list by spend |
+| `get_metrics` | Requests, latency p50/p95, error rate, cache hit rate, spend |
+| `get_provider_health` | Per-provider failure rates, requests served, spend |
+| `get_recent_traces` | Recent requests, filterable by team, session, errors only |
+| `get_trace_detail` | Full detail for one request: route, attempts, tokens, PII counts |
+| `get_error_summary` | Error and rejection breakdown by error code |
+
+**Run:**
+```bash
+.venv/bin/python -m scripts.mcp_server --base-url http://localhost:8000 --admin-token <token>
+```
+
+**Claude Desktop config** (`~/.config/claude/claude_desktop_config.json`):
+```json
+{
+  "mcpServers": {
+    "tomato": {
+      "command": "/path/to/tomato_ai/.venv/bin/python",
+      "args": ["-m", "scripts.mcp_server",
+               "--base-url", "http://localhost:8000",
+               "--admin-token", "<your-admin-token>"]
+    }
+  }
+}
+```
 
 ## Reference app: refund agent (M8)
 

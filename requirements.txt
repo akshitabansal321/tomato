@@ -5,6 +5,8 @@ sqlalchemy[asyncio]==2.1.10
 aiosqlite
 asyncpg
 redis==8.2.1
+hiredis
 pydantic-settings
 jsonschema
 numpy
+"mcp[cli]"
