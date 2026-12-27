@@ -61,4 +61,4 @@ def get_settings() -> Settings:
 
 
 def split_csv(value: str) -> list[str]:
-    return [v.strip() for v in value.split(",") if v.strip()]
+    return [item.strip() for item in value.split(",") if item.strip()]

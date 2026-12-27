@@ -7,14 +7,14 @@ import sys
 import httpx
 from openai import OpenAI
 
-base = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
-key = httpx.post(f"{base}/api/eval/team", json={}).json()["api_key"]
-print("providers:", httpx.get(f"{base}/api/eval/providers").json())
+base_url = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
+key = httpx.post(f"{base_url}/api/eval/team", json={}).json()["api_key"]
+print("providers:", httpx.get(f"{base_url}/api/eval/providers").json())
 
-client = OpenAI(base_url=f"{base}/v1", api_key=key)
+client = OpenAI(base_url=f"{base_url}/v1", api_key=key)
 
-r = client.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Say hi in 5 words"}])
-print("non-stream:", r.model, "|", r.choices[0].message.content, "|", r.usage)
+response = client.chat.completions.create(model="auto", messages=[{"role": "user", "content": "Say hi in 5 words"}])
+print("non-stream:", response.model, "|", response.choices[0].message.content, "|", response.usage)
 
 print("stream: ", end="")
 for chunk in client.chat.completions.create(model="auto", stream=True,
@@ -28,6 +28,6 @@ for chunk in client.chat.completions.create(model="auto", stream=True,
 tools = [{"type": "function", "function": {
     "name": "get_order", "description": "Get an order by id",
     "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}, "required": ["order_id"]}}}]
-r = client.chat.completions.create(model="auto", tools=tools,
-                                   messages=[{"role": "user", "content": "What is the status of order ORD-42?"}])
-print("tool call:", r.choices[0].finish_reason, r.choices[0].message.tool_calls)
+response = client.chat.completions.create(model="auto", tools=tools,
+                                          messages=[{"role": "user", "content": "What is the status of order ORD-42?"}])
+print("tool call:", response.choices[0].finish_reason, response.choices[0].message.tool_calls)

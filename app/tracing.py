@@ -61,35 +61,36 @@ class TraceCtx:
         self.started = started
         self._emitted = False
         self.deferred = False  # streaming responses emit when the stream ends
-        self.rec = TraceRecord(
+        self.record = TraceRecord(
             id=request_id, ts=datetime.now(timezone.utc).isoformat(),
             team_id=principal.team_id, team_name=principal.team_name,
             key_prefix=principal.key_prefix, policy=principal.routing_policy)
 
-    def set(self, **kw) -> None:
-        for k, v in kw.items():
-            setattr(self.rec, k, v)
+    def set(self, **fields) -> None:
+        for field_name, value in fields.items():
+            setattr(self.record, field_name, value)
 
     def preview_request(self, body: dict) -> None:
-        for m in reversed(body.get("messages", [])):
-            if m.get("role") in ("user", "tool"):
-                c = m.get("content")
-                self.rec.request_preview = redact_text(c if isinstance(c, str) else json.dumps(c))[:PREVIEW_CHARS]
+        for message in reversed(body.get("messages", [])):
+            if message.get("role") in ("user", "tool"):
+                content = message.get("content")
+                self.record.request_preview = redact_text(
+                    content if isinstance(content, str) else json.dumps(content))[:PREVIEW_CHARS]
                 return
 
     def preview_response(self, text: str | None) -> None:
         if text:
-            self.rec.response_preview = redact_text(text)[:PREVIEW_CHARS]  # models can echo PII
+            self.record.response_preview = redact_text(text)[:PREVIEW_CHARS]  # models can echo PII
 
     def emit(self) -> None:
         if self._emitted or self.queue is None:
             return
         self._emitted = True
-        r = self.rec
-        r.latency_ms = round((time.perf_counter() - self.started) * 1000, 2)
+        trace_record = self.record
+        trace_record.latency_ms = round((time.perf_counter() - self.started) * 1000, 2)
         if not self.deferred:  # streams set overhead at first byte
-            r.overhead_ms = round(max(0.0, r.latency_ms - r.upstream_ms), 2)
-        spawn(self.queue.publish(asdict(r)))
+            trace_record.overhead_ms = round(max(0.0, trace_record.latency_ms - trace_record.upstream_ms), 2)
+        spawn(self.queue.publish(asdict(trace_record)))
 
 
 # ---------- queues ----------
@@ -100,16 +101,16 @@ class MemoryQueue:
     def __init__(self, maxlen: int = 100_000):
         self.items: deque = deque(maxlen=maxlen)
 
-    async def publish(self, rec: dict) -> None:
-        self.items.append(rec)
+    async def publish(self, trace_record: dict) -> None:
+        self.items.append(trace_record)
 
     async def read(self, count: int, block_ms: int) -> list[tuple[str, dict]]:
         if not self.items and block_ms:
             await asyncio.sleep(block_ms / 1000)
-        out = []
-        while self.items and len(out) < count:
-            out.append(("mem", self.items.popleft()))
-        return out
+        entries = []
+        while self.items and len(entries) < count:
+            entries.append(("mem", self.items.popleft()))
+        return entries
 
     async def ack(self, ids: list[str]) -> None:
         pass
@@ -121,7 +122,7 @@ class RedisStreamQueue:
 
     def __init__(self, redis, stream: str = "tomato:traces", group: str = "trace-writers",
                  consumer: str = "worker-1", maxlen: int = 100_000, reclaim_idle_ms: int = 60_000):
-        self.r = redis
+        self.redis = redis
         self.stream, self.group, self.consumer = stream, group, consumer
         self.maxlen = maxlen
         self.reclaim_idle_ms = reclaim_idle_ms
@@ -129,23 +130,23 @@ class RedisStreamQueue:
         self._group_ready = False
         self._last_reclaim = 0.0
 
-    async def publish(self, rec: dict) -> None:
+    async def publish(self, trace_record: dict) -> None:
         try:
             # Approximate trim keeps the stream bounded at O(1) cost
-            await self.r.xadd(self.stream, {"d": json.dumps(rec, default=str)},
-                              maxlen=self.maxlen, approximate=True)
-        except (RedisError, OSError, asyncio.TimeoutError) as e:
+            await self.redis.xadd(self.stream, {"d": json.dumps(trace_record, default=str)},
+                                  maxlen=self.maxlen, approximate=True)
+        except (RedisError, OSError, asyncio.TimeoutError) as error:
             self.dropped += 1
             if self.dropped == 1 or self.dropped % 100 == 0:
-                log.warning("trace dropped (%d so far): %s", self.dropped, e)
+                log.warning("trace dropped (%d so far): %s", self.dropped, error)
 
     async def _ensure_group(self) -> None:
         if self._group_ready:
             return
         try:
-            await self.r.xgroup_create(self.stream, self.group, id="0", mkstream=True)
-        except RedisError as e:
-            if "BUSYGROUP" not in str(e):
+            await self.redis.xgroup_create(self.stream, self.group, id="0", mkstream=True)
+        except RedisError as error:
+            if "BUSYGROUP" not in str(error):
                 raise
         self._group_ready = True
 
@@ -155,35 +156,35 @@ class RedisStreamQueue:
         # Every 30s, take over entries another worker read but never acked
         if time.monotonic() - self._last_reclaim > 30:
             self._last_reclaim = time.monotonic()
-            res = await self.r.xautoclaim(self.stream, self.group, self.consumer,
-                                          min_idle_time=self.reclaim_idle_ms, start_id="0-0", count=count)
-            entries = res[1] if res else []
+            claim_result = await self.redis.xautoclaim(self.stream, self.group, self.consumer,
+                                                       min_idle_time=self.reclaim_idle_ms, start_id="0-0", count=count)
+            entries = claim_result[1] if claim_result else []
         if not entries:
             # BLOCK 0 means "wait forever" in Redis, so a 0 here means don't block at all
-            res = await self.r.xreadgroup(self.group, self.consumer, {self.stream: ">"},
-                                          count=count, block=block_ms or None)
-            entries = res[0][1] if res else []
-        out = []
+            read_result = await self.redis.xreadgroup(self.group, self.consumer, {self.stream: ">"},
+                                                      count=count, block=block_ms or None)
+            entries = read_result[0][1] if read_result else []
+        parsed_entries = []
         for entry_id, fields in entries:
             raw = fields.get(b"d") or fields.get("d")
             try:
-                out.append((entry_id, json.loads(raw)))
+                parsed_entries.append((entry_id, json.loads(raw)))
             except (TypeError, ValueError):
                 log.error("bad trace entry %s, skipping", entry_id)
-                await self.r.xack(self.stream, self.group, entry_id)
-        return out
+                await self.redis.xack(self.stream, self.group, entry_id)
+        return parsed_entries
 
     async def ack(self, ids: list) -> None:
         if ids:
-            await self.r.xack(self.stream, self.group, *ids)
+            await self.redis.xack(self.stream, self.group, *ids)
 
     async def lag(self) -> int | None:
         try:
-            groups = await self.r.xinfo_groups(self.stream)
-            for g in groups:
-                name = g.get("name") or g.get(b"name")
+            groups = await self.redis.xinfo_groups(self.stream)
+            for group_info in groups:
+                name = group_info.get("name") or group_info.get(b"name")
                 if name in (self.group, self.group.encode()):
-                    return int(g.get("lag") or 0) + int(g.get("pending") or 0)
+                    return int(group_info.get("lag") or 0) + int(group_info.get("pending") or 0)
         except (RedisError, OSError, asyncio.TimeoutError):
             return None
         return 0

@@ -14,21 +14,22 @@ def _tokens(text: str) -> int:
 
 def _prompt_tokens(body: dict) -> int:
     total = 0
-    for m in body.get("messages", []):
-        c = m.get("content")
-        total += 4 + _tokens(c if isinstance(c, str) else json.dumps(c or ""))
+    for message in body.get("messages", []):
+        content = message.get("content")
+        total += 4 + _tokens(content if isinstance(content, str) else json.dumps(content or ""))
     if body.get("tools"):
         total += _tokens(json.dumps(body["tools"]))
     return total
 
 
 def _sample_args(schema: dict) -> dict:
-    props = (schema or {}).get("properties", {})
-    out = {}
-    for name in (schema or {}).get("required", list(props)):
-        t = props.get(name, {}).get("type", "string")
-        out[name] = {"integer": 1, "number": 1.0, "boolean": True, "array": [], "object": {}}.get(t, "ORD-1001")
-    return out
+    properties = (schema or {}).get("properties", {})
+    sample_arguments = {}
+    for name in (schema or {}).get("required", list(properties)):
+        value_type = properties.get(name, {}).get("type", "string")
+        sample_arguments[name] = {"integer": 1, "number": 1.0, "boolean": True, "array": [],
+                                  "object": {}}.get(value_type, "ORD-1001")
+    return sample_arguments
 
 
 class MockProvider(Provider):
@@ -38,25 +39,25 @@ class MockProvider(Provider):
         self._latency = latency_ms / 1000
 
     def _decide(self, body: dict) -> tuple[str | None, list[dict] | None]:
-        msgs = body.get("messages", [])
+        messages = body.get("messages", [])
         tools = body.get("tools") or []
-        last = msgs[-1] if msgs else {}
+        last_message = messages[-1] if messages else {}
         # Call the first tool once, then answer after the tool result comes back
-        if tools and last.get("role") != "tool" and body.get("tool_choice") != "none":
-            fn = tools[0].get("function", {})
+        if tools and last_message.get("role") != "tool" and body.get("tool_choice") != "none":
+            function = tools[0].get("function", {})
             call = {"id": "call_" + uuid.uuid4().hex[:12], "type": "function",
-                    "function": {"name": fn.get("name", "tool"),
-                                 "arguments": json.dumps(_sample_args(fn.get("parameters", {})))}}
+                    "function": {"name": function.get("name", "tool"),
+                                 "arguments": json.dumps(_sample_args(function.get("parameters", {})))}}
             return None, [call]
-        if last.get("role") == "tool":
-            return f"Mock answer using tool result: {str(last.get('content'))[:200]}", None
-        rf = body.get("response_format") or {}
-        if rf.get("type") == "json_schema":
-            schema = (rf.get("json_schema") or {}).get("schema") or {}
+        if last_message.get("role") == "tool":
+            return f"Mock answer using tool result: {str(last_message.get('content'))[:200]}", None
+        response_format = body.get("response_format") or {}
+        if response_format.get("type") == "json_schema":
+            schema = (response_format.get("json_schema") or {}).get("schema") or {}
             return json.dumps(_sample_args(schema)), None
-        if rf.get("type") == "json_object":
+        if response_format.get("type") == "json_object":
             return json.dumps({"reply": "mock"}), None
-        content = last.get("content")
+        content = last_message.get("content")
         text = content if isinstance(content, str) else json.dumps(content)
         return f"Mock reply to: {text[:200]}", None
 
@@ -64,39 +65,41 @@ class MockProvider(Provider):
         if self._latency:
             await asyncio.sleep(self._latency)
         content, calls = self._decide(body)
-        pt = _prompt_tokens(body)
-        ct = _tokens(content or json.dumps(calls))
-        msg = {"role": "assistant", "content": content}
+        prompt_tokens = _prompt_tokens(body)
+        completion_tokens = _tokens(content or json.dumps(calls))
+        message = {"role": "assistant", "content": content}
         if calls:
-            msg["tool_calls"] = calls
+            message["tool_calls"] = calls
         return {
             "id": "chatcmpl-" + uuid.uuid4().hex,
             "object": "chat.completion",
             "created": int(time.time()),
             "model": body["model"],
-            "choices": [{"index": 0, "message": msg,
+            "choices": [{"index": 0, "message": message,
                          "finish_reason": "tool_calls" if calls else "stop"}],
-            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+            "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                      "total_tokens": prompt_tokens + completion_tokens},
         }
 
     async def stream(self, body: dict) -> AsyncIterator[dict]:
-        full = await self.complete(body)
-        base = {"id": full["id"], "object": "chat.completion.chunk",
-                "created": full["created"], "model": full["model"]}
-        msg = full["choices"][0]["message"]
+        full_response = await self.complete(body)
+        base_chunk = {"id": full_response["id"], "object": "chat.completion.chunk",
+                      "created": full_response["created"], "model": full_response["model"]}
+        message = full_response["choices"][0]["message"]
 
-        def chunk(delta: dict, finish: str | None = None) -> dict:
-            return {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        def chunk(delta: dict, finish_reason: str | None = None) -> dict:
+            return {**base_chunk, "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
 
         yield chunk({"role": "assistant", "content": ""})
-        if msg.get("tool_calls"):
-            for i, c in enumerate(msg["tool_calls"]):
-                yield chunk({"tool_calls": [{"index": i, "id": c["id"], "type": "function",
-                                             "function": {"name": c["function"]["name"], "arguments": ""}}]})
-                yield chunk({"tool_calls": [{"index": i, "function": {"arguments": c["function"]["arguments"]}}]})
+        if message.get("tool_calls"):
+            for index, tool_call in enumerate(message["tool_calls"]):
+                yield chunk({"tool_calls": [{"index": index, "id": tool_call["id"], "type": "function",
+                                             "function": {"name": tool_call["function"]["name"], "arguments": ""}}]})
+                yield chunk({"tool_calls": [{"index": index,
+                                             "function": {"arguments": tool_call["function"]["arguments"]}}]})
         else:
-            for word in msg["content"].split(" "):
+            for word in message["content"].split(" "):
                 yield chunk({"content": word + " "})
                 await asyncio.sleep(0)
-        yield chunk({}, full["choices"][0]["finish_reason"])
-        yield {**base, "choices": [], "usage": full["usage"]}
+        yield chunk({}, full_response["choices"][0]["finish_reason"])
+        yield {**base_chunk, "choices": [], "usage": full_response["usage"]}

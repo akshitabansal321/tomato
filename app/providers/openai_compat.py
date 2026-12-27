@@ -23,36 +23,36 @@ class OpenAICompatProvider(Provider):
         self._client = client
 
     def _prepare(self, body: dict) -> dict:
-        drop = _DROP.get(self.name, set())
-        return {k: v for k, v in body.items() if k not in drop}
+        dropped_fields = _DROP.get(self.name, set())
+        return {field: value for field, value in body.items() if field not in dropped_fields}
 
     @staticmethod
-    def _error(resp_status: int, text: str) -> ProviderError:
+    def _error(status_code: int, text: str) -> ProviderError:
         try:
-            msg = json.loads(text).get("error", {}).get("message") or text
+            message = json.loads(text).get("error", {}).get("message") or text
         except (ValueError, AttributeError):
-            msg = text
-        return ProviderError(resp_status, str(msg)[:500])
+            message = text
+        return ProviderError(status_code, str(message)[:500])
 
     async def complete(self, body: dict) -> dict:
         try:
-            r = await self._client.post(self._url, json=self._prepare(body), headers=self._headers)
-        except httpx.TimeoutException as e:
-            raise ProviderError(504, f"{self.name} timed out") from e
-        except httpx.HTTPError as e:
-            raise ProviderError(502, f"{self.name} connection error: {e}") from e
-        if r.status_code >= 400:
-            raise self._error(r.status_code, r.text)
-        return r.json()
+            response = await self._client.post(self._url, json=self._prepare(body), headers=self._headers)
+        except httpx.TimeoutException as error:
+            raise ProviderError(504, f"{self.name} timed out") from error
+        except httpx.HTTPError as error:
+            raise ProviderError(502, f"{self.name} connection error: {error}") from error
+        if response.status_code >= 400:
+            raise self._error(response.status_code, response.text)
+        return response.json()
 
     async def stream(self, body: dict) -> AsyncIterator[dict]:
         payload = self._prepare({**body, "stream": True,
                                  "stream_options": {"include_usage": True}})
         try:
-            async with self._client.stream("POST", self._url, json=payload, headers=self._headers) as r:
-                if r.status_code >= 400:
-                    raise self._error(r.status_code, (await r.aread()).decode(errors="replace"))
-                async for line in r.aiter_lines():
+            async with self._client.stream("POST", self._url, json=payload, headers=self._headers) as response:
+                if response.status_code >= 400:
+                    raise self._error(response.status_code, (await response.aread()).decode(errors="replace"))
+                async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -63,7 +63,7 @@ class OpenAICompatProvider(Provider):
                     if not chunk.get("usage") and (chunk.get("x_groq") or {}).get("usage"):
                         chunk["usage"] = chunk["x_groq"]["usage"]
                     yield chunk
-        except httpx.TimeoutException as e:
-            raise ProviderError(504, f"{self.name} timed out") from e
-        except httpx.HTTPError as e:
-            raise ProviderError(502, f"{self.name} connection error: {e}") from e
+        except httpx.TimeoutException as error:
+            raise ProviderError(504, f"{self.name} timed out") from error
+        except httpx.HTTPError as error:
+            raise ProviderError(502, f"{self.name} connection error: {error}") from error

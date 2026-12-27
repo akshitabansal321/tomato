@@ -24,19 +24,19 @@ class TeamIn(BaseModel):
 @router.post("/team")
 async def create_team(payload: TeamIn | None = None):
     payload = payload or TeamIn()
-    s = get_settings()
-    policy = payload.routing_policy if payload.routing_policy in POLICIES else s.default_routing_policy
-    raw, key_hash, prefix = generate_key()
-    async with SessionLocal() as db:
+    settings = get_settings()
+    policy = payload.routing_policy if payload.routing_policy in POLICIES else settings.default_routing_policy
+    raw_key, key_hash, prefix = generate_key()
+    async with SessionLocal() as session:
         team = Team(name=f"eval-{uuid.uuid4().hex[:10]}", routing_policy=policy,
                     budget_inr=payload.budget_inr,
                     budget_tokens=payload.budget_tokens, blocked_topics=payload.blocked_topics or [])
-        db.add(team)
-        await db.flush()
-        db.add(ApiKey(team_id=team.id, key_hash=key_hash, prefix=prefix,
-                      rpm=payload.rpm or s.default_rpm))
-        await db.commit()
-    return {"api_key": raw}
+        session.add(team)
+        await session.flush()
+        session.add(ApiKey(team_id=team.id, key_hash=key_hash, prefix=prefix,
+                           rpm=payload.rpm or settings.default_rpm))
+        await session.commit()
+    return {"api_key": raw_key}
 
 
 @router.get("/providers")

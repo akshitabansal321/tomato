@@ -15,8 +15,8 @@ class ModelInfo:
     speed: int        # 1-10, higher is faster
 
     def cost_inr(self, prompt_tokens: int, completion_tokens: int, usd_to_inr: float) -> float:
-        usd = (prompt_tokens * self.usd_in + completion_tokens * self.usd_out) / 1_000_000
-        return usd * usd_to_inr
+        cost_usd = (prompt_tokens * self.usd_in + completion_tokens * self.usd_out) / 1_000_000
+        return cost_usd * usd_to_inr
 
 
 # Keyed by model id. Unknown ids configured via env get DEFAULT_META.
@@ -43,9 +43,9 @@ POLICIES = ("cheapest", "fastest", "best_quality")
 def rank(models: list[ModelInfo], policy: str) -> list[ModelInfo]:
     """Orders candidates by policy. Ties keep config order."""
     if policy == "fastest":
-        key = lambda m: -m.speed
+        sort_key = lambda model: -model.speed
     elif policy == "best_quality":
-        key = lambda m: -m.quality
+        sort_key = lambda model: -model.quality
     else:
-        key = lambda m: m.usd_in + m.usd_out
-    return sorted(models, key=key)
+        sort_key = lambda model: model.usd_in + model.usd_out
+    return sorted(models, key=sort_key)

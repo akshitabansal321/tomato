@@ -26,44 +26,44 @@ log = logging.getLogger("tomato.chat")
 
 
 def _validate(body: dict) -> None:
-    msgs = body.get("messages")
-    if not isinstance(msgs, list) or not msgs:
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
         raise openai_error(400, "'messages' must be a non-empty array.", "invalid_messages")
-    for m in msgs:
-        if not isinstance(m, dict) or "role" not in m:
+    for message in messages:
+        if not isinstance(message, dict) or "role" not in message:
             raise openai_error(400, "Each message needs a 'role'.", "invalid_messages")
 
 
-def _sse(obj: dict | str) -> bytes:
-    data = obj if isinstance(obj, str) else json.dumps(obj, separators=(",", ":"))
+def _sse(payload: dict | str) -> bytes:
+    data = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"))
     return f"data: {data}\n\n".encode()
 
 
 def _chars_to_tokens(text_or_len) -> int:
-    n = text_or_len if isinstance(text_or_len, int) else len(text_or_len)
-    return max(1, n // 4) if n else 0
+    char_count = text_or_len if isinstance(text_or_len, int) else len(text_or_len)
+    return max(1, char_count // 4) if char_count else 0
 
 
-def _inr(x: float) -> str:
+def _inr(amount_inr: float) -> str:
     # 2 decimals for normal amounts, significant digits for tiny ones
-    return f"{x:.2f}" if x >= 1 or x == 0 else f"{x:.3g}"
+    return f"{amount_inr:.2f}" if amount_inr >= 1 or amount_inr == 0 else f"{amount_inr:.3g}"
 
 
-def _limit_error(dec: Decision, p: Principal, headers: dict):
-    if dec.code == RPM_EXCEEDED:
+def _limit_error(decision: Decision, principal: Principal, headers: dict):
+    if decision.code == RPM_EXCEEDED:
         return openai_error(
-            429, f"Rate limit reached for this API key: {p.rpm} requests per minute. "
-                 f"Retry in {dec.retry_after_s}s.",
+            429, f"Rate limit reached for this API key: {principal.rpm} requests per minute. "
+                 f"Retry in {decision.retry_after_s}s.",
             "rate_limit_exceeded", "rate_limit_error",
-            headers={**headers, "Retry-After": str(dec.retry_after_s),
-                     "x-ratelimit-reset-requests": f"{dec.retry_after_s}s"})
-    if dec.code == INR_EXCEEDED:
-        msg = (f"Team '{p.team_name}' has used its budget: spent ₹{_inr(dec.spent_inr)} "
-               f"of ₹{_inr(p.budget_inr)} this period.")
+            headers={**headers, "Retry-After": str(decision.retry_after_s),
+                     "x-ratelimit-reset-requests": f"{decision.retry_after_s}s"})
+    if decision.code == INR_EXCEEDED:
+        message = (f"Team '{principal.team_name}' has used its budget: spent ₹{_inr(decision.spent_inr)} "
+                   f"of ₹{_inr(principal.budget_inr)} this period.")
     else:
-        msg = (f"Team '{p.team_name}' has used its token budget: {dec.spent_tokens} "
-               f"of {p.budget_tokens} tokens this period.")
-    return openai_error(429, msg, "budget_exceeded", "insufficient_quota", headers=headers)
+        message = (f"Team '{principal.team_name}' has used its token budget: {decision.spent_tokens} "
+                   f"of {principal.budget_tokens} tokens this period.")
+    return openai_error(429, message, "budget_exceeded", "insufficient_quota", headers=headers)
 
 
 def _complete_call(timeout_s: float):
@@ -79,19 +79,19 @@ def _stream_call(first_token_timeout_s: float):
     """Opens the upstream stream and waits for the first chunk. Failing here is still
     recoverable because nothing has been sent to the client yet."""
     async def call(provider: Provider, body: dict):
-        agen = provider.stream(body)
+        upstream_chunks = provider.stream(body)
         try:
-            first = await asyncio.wait_for(agen.__anext__(), first_token_timeout_s)
+            first_chunk = await asyncio.wait_for(upstream_chunks.__anext__(), first_token_timeout_s)
         except StopAsyncIteration:
-            await agen.aclose()
+            await upstream_chunks.aclose()
             raise ProviderError(502, f"{provider.name} returned an empty stream")
         except asyncio.TimeoutError:
-            await agen.aclose()
+            await upstream_chunks.aclose()
             raise ProviderError(504, f"{provider.name}: no first token in {first_token_timeout_s}s")
         except BaseException:
-            await agen.aclose()
+            await upstream_chunks.aclose()
             raise
-        return first, agen
+        return first_chunk, upstream_chunks
     return call
 
 
@@ -105,29 +105,29 @@ async def chat_completions(
     """Thin wrapper: every outcome, including errors, produces exactly one trace."""
     started = time.perf_counter()
     request_id = "req_" + uuid.uuid4().hex[:16]
-    tr = TraceCtx(request.app.state.trace_queue, request_id, principal, started)
+    trace = TraceCtx(request.app.state.trace_queue, request_id, principal, started)
     if x_tomato_session:
-        tr.set(agent_session=x_tomato_session[:80])
+        trace.set(agent_session=x_tomato_session[:80])
     try:
-        resp = await _handle(request, principal, x_tomato_chaos, request_id, tr)
-    except HTTPException as e:
-        detail = e.detail if isinstance(e.detail, dict) else {}
-        tr.set(status=e.status_code, error_code=(detail.get("error") or {}).get("code"))
-        if getattr(e, "attempts", None):
-            tr.set(attempts=[a.as_dict() for a in e.attempts])
-        tr.emit()
+        response = await _handle(request, principal, x_tomato_chaos, request_id, trace)
+    except HTTPException as error:
+        detail = error.detail if isinstance(error.detail, dict) else {}
+        trace.set(status=error.status_code, error_code=(detail.get("error") or {}).get("code"))
+        if getattr(error, "attempts", None):
+            trace.set(attempts=[attempt.as_dict() for attempt in error.attempts])
+        trace.emit()
         raise
     except Exception:
-        tr.set(status=500, error_code="internal_error")
-        tr.emit()
+        trace.set(status=500, error_code="internal_error")
+        trace.emit()
         raise
-    if not tr.deferred:
-        tr.emit()
-    return resp
+    if not trace.deferred:
+        trace.emit()
+    return response
 
 
 async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | None,
-                  request_id: str, tr: TraceCtx):
+                  request_id: str, trace: TraceCtx):
     try:
         body = await request.json()
     except ValueError:
@@ -135,11 +135,11 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
     if not isinstance(body, dict):
         raise openai_error(400, "Request body must be a JSON object.", "invalid_json")
     _validate(body)
-    tr.set(requested_model=str(body.get("model"))[:120] if body.get("model") else None,
-           stream=bool(body.get("stream")))
+    trace.set(requested_model=str(body.get("model"))[:120] if body.get("model") else None,
+              stream=bool(body.get("stream")))
 
-    st = request.app.state
-    s = st.settings
+    app_state = request.app.state
+    settings = app_state.settings
     base_headers = {"x-request-id": request_id}
 
     # Guardrail 1: blocked topics. Checked on the original text, before anything is spent.
@@ -150,15 +150,15 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
 
     # Guardrail 2: PII never leaves the gateway. Everything below sees only the redacted body.
     pii: Counter = Counter()
-    if s.pii_redaction:
+    if settings.pii_redaction:
         body, pii = redact_body(body)
-    tr.set(pii=dict(pii))
-    tr.preview_request(body)
+    trace.set(pii=dict(pii))
+    trace.preview_request(body)
     if pii:
-        base_headers["x-tomato-pii-redacted"] = ",".join(f"{k}:{v}" for k, v in sorted(pii.items()))
+        base_headers["x-tomato-pii-redacted"] = ",".join(f"{pii_type}:{count}" for pii_type, count in sorted(pii.items()))
 
-    cands = candidates(st.registry, body.get("model"), principal.routing_policy)
-    if not cands:
+    candidate_models = candidates(app_state.registry, body.get("model"), principal.routing_policy)
+    if not candidate_models:
         raise openai_error(503, "No providers configured.", "no_providers", headers=base_headers)
     chaos = parse_chaos(x_tomato_chaos)
     schema = output_schema(body)
@@ -167,53 +167,57 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
     # Schema output must be validated before the client sees it, so the upstream call is buffered
     upstream_stream = stream and schema is None
     if not upstream_stream:
-        body = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
+        body = {field: value for field, value in body.items() if field not in ("stream", "stream_options")}
 
     # Rate limit + budget check and cost reservation: one Redis round trip
-    prompt_est = estimate_prompt_tokens(body)
-    completion_est = requested_completion_tokens(body, s.completion_estimate_tokens)
-    est_tokens = prompt_est + completion_est
-    est_inr = max(c.cost_inr(prompt_est, completion_est, s.usd_to_inr) for c in cands[:3])
-    dec = await st.limits.admit(principal.key_id, principal.rpm, principal.team_id,
-                                principal.budget_inr, principal.budget_tokens, est_inr, est_tokens)
-    rl_headers = {**base_headers,
-                  "x-ratelimit-limit-requests": str(principal.rpm),
-                  "x-ratelimit-remaining-requests": str(dec.rpm_remaining)}
-    if not dec.ok:
-        raise _limit_error(dec, principal, rl_headers)
+    estimated_prompt_tokens = estimate_prompt_tokens(body)
+    estimated_completion_tokens = requested_completion_tokens(body, settings.completion_estimate_tokens)
+    estimated_tokens = estimated_prompt_tokens + estimated_completion_tokens
+    estimated_cost_inr = max(
+        candidate.cost_inr(estimated_prompt_tokens, estimated_completion_tokens, settings.usd_to_inr)
+        for candidate in candidate_models[:3])
+    decision = await app_state.limits.admit(
+        principal.key_id, principal.rpm, principal.team_id, principal.budget_inr,
+        principal.budget_tokens, estimated_cost_inr, estimated_tokens)
+    rate_limit_headers = {**base_headers,
+                          "x-ratelimit-limit-requests": str(principal.rpm),
+                          "x-ratelimit-remaining-requests": str(decision.rpm_remaining)}
+    if not decision.ok:
+        raise _limit_error(decision, principal, rate_limit_headers)
     admitted_at = time.time()
 
     def settle(cost: float, tokens: int) -> None:
         """Swaps the reservation for the real cost. Runs in the background."""
-        spawn(st.limits.settle(principal.team_id, est_inr, est_tokens, cost, tokens, admitted_at))
+        spawn(app_state.limits.settle(principal.team_id, estimated_cost_inr, estimated_tokens,
+                                      cost, tokens, admitted_at))
 
     def cost_of(model, usage: Usage) -> float:
-        return model.cost_inr(usage.prompt_tokens, usage.completion_tokens, s.usd_to_inr)
+        return model.cost_inr(usage.prompt_tokens, usage.completion_tokens, settings.usd_to_inr)
 
-    complete = _complete_call(s.upstream_timeout_s)
-    call = _stream_call(s.first_token_timeout_s) if upstream_stream else complete
+    complete = _complete_call(settings.upstream_timeout_s)
+    call = _stream_call(settings.first_token_timeout_s) if upstream_stream else complete
     try:
         result, target, attempts, breaker_state = await execute(
-            st.registry, st.breaker, s, cands, chaos, body, call)
-    except Exception as e:
+            app_state.registry, app_state.breaker, settings, candidate_models, chaos, body, call)
+    except Exception as error:
         settle(0.0, 0)  # nothing was served, release the reservation
-        if hasattr(e, "headers"):
-            e.headers = {**(e.headers or {}), **rl_headers}
+        if hasattr(error, "headers"):
+            error.headers = {**(error.headers or {}), **rate_limit_headers}
         raise
 
     def route_headers() -> dict:
         request.state.route = {"request_id": request_id, "provider": target.provider, "model": target.model,
-                               "attempts": [a.as_dict() for a in attempts],
-                               "fallback": target.model != cands[0].model or len(attempts) > 1}
-        tr.set(provider=target.provider, model=target.model, attempts=request.state.route["attempts"],
-               fallback=request.state.route["fallback"],
-               upstream_ms=round(sum(a.ms for a in attempts), 2))
-        return {**rl_headers, "x-tomato-provider": target.provider,
+                               "attempts": [attempt.as_dict() for attempt in attempts],
+                               "fallback": target.model != candidate_models[0].model or len(attempts) > 1}
+        trace.set(provider=target.provider, model=target.model, attempts=request.state.route["attempts"],
+                  fallback=request.state.route["fallback"],
+                  upstream_ms=round(sum(attempt.ms for attempt in attempts), 2))
+        return {**rate_limit_headers, "x-tomato-provider": target.provider,
                 "x-tomato-model": target.model, "x-tomato-attempts": str(len(attempts)),
                 "x-tomato-fallback": str(request.state.route["fallback"]).lower()}
 
     if not upstream_stream:
-        usage = _usage_of(result, prompt_est)
+        usage = _usage_of(result, estimated_prompt_tokens)
         cost, tokens = cost_of(target, usage), usage.total
         schema_state = None
 
@@ -225,24 +229,24 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
             if errors:
                 log.info("%s schema invalid on %s, repairing: %s", request_id, target.model, errors[:3])
                 repair_body = {**body, "messages": repair_messages(body["messages"], content, errors, schema)}
-                repair_cands = [target] + [c for c in cands if c.model != target.model]
+                repair_candidates = [target] + [candidate for candidate in candidate_models if candidate.model != target.model]
                 try:
-                    result, target, more, _ = await execute(
-                        st.registry, st.breaker, s, repair_cands, chaos, repair_body, complete)
+                    result, target, repair_attempts, _ = await execute(
+                        app_state.registry, app_state.breaker, settings, repair_candidates, chaos, repair_body, complete)
                 except Exception:
                     settle(cost, tokens)
                     raise
-                attempts = attempts + more
-                usage2 = _usage_of(result, estimate_prompt_tokens(repair_body))
-                cost, tokens = cost + cost_of(target, usage2), tokens + usage2.total
-                usage = Usage(usage.prompt_tokens + usage2.prompt_tokens,
-                              usage.completion_tokens + usage2.completion_tokens,
-                              "provider" if "estimated" not in (usage.source, usage2.source) else "estimated")
+                attempts = attempts + repair_attempts
+                repair_usage = _usage_of(result, estimate_prompt_tokens(repair_body))
+                cost, tokens = cost + cost_of(target, repair_usage), tokens + repair_usage.total
+                usage = Usage(usage.prompt_tokens + repair_usage.prompt_tokens,
+                              usage.completion_tokens + repair_usage.completion_tokens,
+                              "provider" if "estimated" not in (usage.source, repair_usage.source) else "estimated")
                 data, errors = validate_output(_message(result).get("content"), schema)
                 schema_state = "repaired"
             if errors:
                 settle(cost, tokens)
-                tr.set(cost_inr=cost, total_tokens=tokens, schema_state="failed")
+                trace.set(cost_inr=cost, total_tokens=tokens, schema_state="failed")
                 raise openai_error(502, "Model output did not match the JSON schema after one repair "
                                         "attempt: " + "; ".join(errors), "schema_validation_failed",
                                    headers=route_headers())
@@ -251,10 +255,11 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
                                "total_tokens": usage.total}
 
         settle(cost, tokens)
-        tr.set(prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
-               total_tokens=usage.total, cost_inr=cost, usage_source=usage.source, schema_state=schema_state)
-        msg = _message(result)
-        tr.preview_response(msg.get("content") or (json.dumps(msg["tool_calls"]) if msg.get("tool_calls") else None))
+        trace.set(prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
+                  total_tokens=usage.total, cost_inr=cost, usage_source=usage.source, schema_state=schema_state)
+        message = _message(result)
+        tool_calls_text = json.dumps(message["tool_calls"]) if message.get("tool_calls") else None
+        trace.preview_response(message.get("content") or tool_calls_text)
         headers = route_headers()
         headers["x-tomato-cost-inr"] = f"{cost:.10f}"
         headers["x-tomato-usage-source"] = usage.source
@@ -266,101 +271,103 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
                                  headers={**headers, "Cache-Control": "no-cache"})
 
     headers = route_headers()
-    first, agen = result
-    tr.deferred = True
-    ttft = (time.perf_counter() - tr.started) * 1000
-    tr.set(ttft_ms=round(ttft, 2), overhead_ms=round(max(0.0, ttft - tr.rec.upstream_ms), 2))
+    first_chunk, upstream_chunks = result
+    trace.deferred = True
+    time_to_first_token_ms = (time.perf_counter() - trace.started) * 1000
+    gateway_overhead_ms = max(0.0, time_to_first_token_ms - trace.record.upstream_ms)
+    trace.set(ttft_ms=round(time_to_first_token_ms, 2), overhead_ms=round(gateway_overhead_ms, 2))
 
     async def relay():
         usage = None
         streamed_chars = 0
         preview: list[str] = []
         try:
-            chunk = first
+            chunk = first_chunk
             while True:
                 if chunk.get("usage"):
                     usage = chunk["usage"]
-                for ch in chunk.get("choices") or ():
-                    d = ch.get("delta") or {}
-                    streamed_chars += len(d.get("content") or "")
-                    if d.get("content") and streamed_chars <= 2000:
-                        preview.append(d["content"])
-                    for tc in d.get("tool_calls") or ():
-                        streamed_chars += len((tc.get("function") or {}).get("arguments") or "")
+                for choice in chunk.get("choices") or ():
+                    delta = choice.get("delta") or {}
+                    streamed_chars += len(delta.get("content") or "")
+                    if delta.get("content") and streamed_chars <= 2000:
+                        preview.append(delta["content"])
+                    for tool_call in delta.get("tool_calls") or ():
+                        streamed_chars += len((tool_call.get("function") or {}).get("arguments") or "")
                 is_usage_only = not chunk.get("choices") and chunk.get("usage")
                 if want_usage or not is_usage_only:
                     chunk.pop("x_groq", None)
                     yield _sse(chunk)
-                chunk = await agen.__anext__()
+                chunk = await upstream_chunks.__anext__()
         except StopAsyncIteration:
             pass
-        except Exception as e:
+        except Exception as error:
             # Bytes already sent, so no fallback is possible. Report in-band, OpenAI style.
-            msg = e.message if isinstance(e, ProviderError) else f"{type(e).__name__}: {e}"
-            log.warning("%s mid-stream failure on %s: %s", request_id, target.provider, msg)
-            spawn(st.breaker.on_failure(target.provider, breaker_state))
-            tr.set(error_code="midstream_error")
-            yield _sse({"error": {"message": msg, "type": "api_error", "code": "upstream_error"}})
+            error_message = error.message if isinstance(error, ProviderError) else f"{type(error).__name__}: {error}"
+            log.warning("%s mid-stream failure on %s: %s", request_id, target.provider, error_message)
+            spawn(app_state.breaker.on_failure(target.provider, breaker_state))
+            trace.set(error_code="midstream_error")
+            yield _sse({"error": {"message": error_message, "type": "api_error", "code": "upstream_error"}})
         finally:
             # Also runs when the client disconnects. Charge what was generated so far.
-            u = from_provider(usage) or Usage(prompt_est, _chars_to_tokens(streamed_chars), "estimated")
-            settle(cost_of(target, u), u.total)
-            tr.set(prompt_tokens=u.prompt_tokens, completion_tokens=u.completion_tokens,
-                   total_tokens=u.total, cost_inr=cost_of(target, u), usage_source=u.source)
-            tr.preview_response("".join(preview))
-            tr.emit()
-            await agen.aclose()
+            final_usage = from_provider(usage) or Usage(
+                estimated_prompt_tokens, _chars_to_tokens(streamed_chars), "estimated")
+            settle(cost_of(target, final_usage), final_usage.total)
+            trace.set(prompt_tokens=final_usage.prompt_tokens, completion_tokens=final_usage.completion_tokens,
+                      total_tokens=final_usage.total, cost_inr=cost_of(target, final_usage), usage_source=final_usage.source)
+            trace.preview_response("".join(preview))
+            trace.emit()
+            await upstream_chunks.aclose()
         yield _sse("[DONE]")
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={**headers, "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _message(resp: dict) -> dict:
-    choices = resp.get("choices") or [{}]
+def _message(completion: dict) -> dict:
+    choices = completion.get("choices") or [{}]
     return choices[0].setdefault("message", {})
 
 
-def _usage_of(resp: dict, prompt_est: int) -> Usage:
-    return from_provider(resp.get("usage")) or Usage(
-        prompt_est, _chars_to_tokens(json.dumps(resp.get("choices", []))), "estimated")
+def _usage_of(completion: dict, estimated_prompt_tokens: int) -> Usage:
+    return from_provider(completion.get("usage")) or Usage(
+        estimated_prompt_tokens, _chars_to_tokens(json.dumps(completion.get("choices", []))), "estimated")
 
 
-async def _replay_as_stream(resp: dict, want_usage: bool):
+async def _replay_as_stream(completion: dict, want_usage: bool):
     """Sends a finished (validated) completion as OpenAI-style SSE chunks."""
-    base = {"id": resp.get("id"), "object": "chat.completion.chunk",
-            "created": resp.get("created"), "model": resp.get("model")}
-    for i, ch in enumerate(resp.get("choices") or []):
-        msg = ch.get("message") or {}
-        yield _sse({**base, "choices": [{"index": i, "delta": {"role": "assistant", "content": ""},
+    base = {"id": completion.get("id"), "object": "chat.completion.chunk",
+            "created": completion.get("created"), "model": completion.get("model")}
+    for choice_index, choice in enumerate(completion.get("choices") or []):
+        message = choice.get("message") or {}
+        yield _sse({**base, "choices": [{"index": choice_index, "delta": {"role": "assistant", "content": ""},
                                          "finish_reason": None}]})
-        delta = {"content": msg.get("content")} if msg.get("content") is not None else {}
-        if msg.get("tool_calls"):
-            delta["tool_calls"] = [{**tc, "index": j} for j, tc in enumerate(msg["tool_calls"])]
-        yield _sse({**base, "choices": [{"index": i, "delta": delta, "finish_reason": None}]})
-        yield _sse({**base, "choices": [{"index": i, "delta": {}, "finish_reason": ch.get("finish_reason")}]})
-    if want_usage and resp.get("usage"):
-        yield _sse({**base, "choices": [], "usage": resp["usage"]})
+        delta = {"content": message.get("content")} if message.get("content") is not None else {}
+        if message.get("tool_calls"):
+            delta["tool_calls"] = [{**tool_call, "index": tool_index} for tool_index, tool_call in enumerate(message["tool_calls"])]
+        yield _sse({**base, "choices": [{"index": choice_index, "delta": delta, "finish_reason": None}]})
+        yield _sse({**base, "choices": [{"index": choice_index, "delta": {}, "finish_reason": choice.get("finish_reason")}]})
+    if want_usage and completion.get("usage"):
+        yield _sse({**base, "choices": [], "usage": completion["usage"]})
     yield _sse("[DONE]")
 
 
 @router.get("/v1/usage")
-async def team_usage(request: Request, p: Principal = Depends(require_principal)):
+async def team_usage(request: Request, principal: Principal = Depends(require_principal)):
     """Current-period spend for the caller's team."""
-    lim = request.app.state.limits
-    inr, tokens = await lim.spent(p.team_id)
+    limits = request.app.state.limits
+    spent_inr, tokens = await limits.spent(principal.team_id)
     return {
-        "team": p.team_name, "period": lim.period,
-        "spent_inr": round(inr, 8), "budget_inr": p.budget_inr,
-        "remaining_inr": None if p.budget_inr is None else round(max(0.0, p.budget_inr - inr), 8),
-        "tokens": tokens, "budget_tokens": p.budget_tokens,
-        "rpm_limit": p.rpm,
+        "team": principal.team_name, "period": limits.period,
+        "spent_inr": round(spent_inr, 8), "budget_inr": principal.budget_inr,
+        "remaining_inr": None if principal.budget_inr is None else round(max(0.0, principal.budget_inr - spent_inr), 8),
+        "tokens": tokens, "budget_tokens": principal.budget_tokens,
+        "rpm_limit": principal.rpm,
     }
 
 
 @router.get("/v1/models")
 async def list_models(request: Request, _: Principal = Depends(require_principal)):
-    reg = request.app.state.registry
+    registry = request.app.state.registry
     return {"object": "list", "data": [
-        {"id": m.model, "object": "model", "owned_by": m.provider} for m in reg.all_models()
+        {"id": model.model, "object": "model", "owned_by": model.provider} for model in registry.all_models()
     ] + [{"id": "auto", "object": "model", "owned_by": "tomato"}]}

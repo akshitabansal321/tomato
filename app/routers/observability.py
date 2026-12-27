@@ -29,140 +29,148 @@ def require_admin(request: Request, authorization: str | None = Header(default=N
         raise openai_error(401, "Admin token required.", "admin_auth_required")
 
 
-def pct(sorted_vals: list[float], p: float) -> float | None:
+def pct(sorted_values: list[float], percentile: float) -> float | None:
     """Nearest-rank percentile."""
-    if not sorted_vals:
+    if not sorted_values:
         return None
-    k = max(0, math.ceil(p / 100 * len(sorted_vals)) - 1)
-    return round(sorted_vals[k], 2)
+    percentile_rank = max(0, math.ceil(percentile / 100 * len(sorted_values)) - 1)
+    return round(sorted_values[percentile_rank], 2)
 
 
 def _lat_stats(rows) -> dict:
-    lat = sorted(r.latency_ms for r in rows)
-    return {"p50_ms": pct(lat, 50), "p95_ms": pct(lat, 95)}
+    latencies = sorted(row.latency_ms for row in rows)
+    return {"p50_ms": pct(latencies, 50), "p95_ms": pct(latencies, 95)}
 
 
-def _is_error(r) -> bool:
-    return r.status >= 500 or r.error_code == "midstream_error"
+def _is_error(row) -> bool:
+    return row.status >= 500 or row.error_code == "midstream_error"
 
 
-def summarize(rows: list, bucket_s: int, since: datetime) -> dict:
-    n = len(rows)
-    ok = [r for r in rows if r.status == 200]
-    errors = sum(_is_error(r) for r in rows)
-    rejected = sum(400 <= r.status < 500 for r in rows)
-    overhead = sorted(r.overhead_ms for r in ok)
-    ttft = sorted(r.ttft_ms for r in ok if r.ttft_ms is not None)
+def summarize(rows: list, bucket_seconds: int, since: datetime) -> dict:
+    request_count = len(rows)
+    successful_rows = [row for row in rows if row.status == 200]
+    errors = sum(_is_error(row) for row in rows)
+    rejected = sum(400 <= row.status < 500 for row in rows)
+    overhead = sorted(row.overhead_ms for row in successful_rows)
+    ttft = sorted(row.ttft_ms for row in successful_rows if row.ttft_ms is not None)
 
     teams: dict[str, list] = defaultdict(list)
     providers: dict[str, dict] = defaultdict(lambda: {"served": [], "attempts": 0, "failures": 0})
-    for r in rows:
-        teams[r.team_name].append(r)
-        if r.provider:
-            providers[r.provider]["served"].append(r)
-        for a in r.attempts or ():
-            if a.get("note") == "chaos":
+    for row in rows:
+        teams[row.team_name].append(row)
+        if row.provider:
+            providers[row.provider]["served"].append(row)
+        for attempt in row.attempts or ():
+            if attempt.get("note") == "chaos":
                 continue  # synthetic failures say nothing about provider health
-            p = providers[a.get("provider")]
-            p["attempts"] += 1
-            p["failures"] += 0 if a.get("ok") else 1
+            provider_stats = providers[attempt.get("provider")]
+            provider_stats["attempts"] += 1
+            provider_stats["failures"] += 0 if attempt.get("ok") else 1
 
     buckets: dict[int, list] = defaultdict(list)
-    for r in rows:
-        ts = r.ts if r.ts.tzinfo else r.ts.replace(tzinfo=timezone.utc)
-        buckets[int(ts.timestamp() // bucket_s * bucket_s)].append(r)
-    start = int(since.timestamp() // bucket_s * bucket_s)
-    end = int(datetime.now(timezone.utc).timestamp() // bucket_s * bucket_s)
+    for row in rows:
+        timestamp = row.ts if row.ts.tzinfo else row.ts.replace(tzinfo=timezone.utc)
+        buckets[int(timestamp.timestamp() // bucket_seconds * bucket_seconds)].append(row)
+    start = int(since.timestamp() // bucket_seconds * bucket_seconds)
+    end = int(datetime.now(timezone.utc).timestamp() // bucket_seconds * bucket_seconds)
     series = []
-    for b in range(start, end + 1, bucket_s):
-        rs = buckets.get(b, [])
-        lat = sorted(r.latency_ms for r in rs if r.status == 200)
-        series.append({"t": datetime.fromtimestamp(b, timezone.utc).isoformat(), "requests": len(rs),
-                       "errors": sum(_is_error(r) for r in rs), "p50_ms": pct(lat, 50), "p95_ms": pct(lat, 95),
-                       "spend_inr": round(sum(r.cost_inr for r in rs), 6)})
+    for bucket_start in range(start, end + 1, bucket_seconds):
+        bucket_rows = buckets.get(bucket_start, [])
+        latencies = sorted(row.latency_ms for row in bucket_rows if row.status == 200)
+        series.append({"t": datetime.fromtimestamp(bucket_start, timezone.utc).isoformat(),
+                       "requests": len(bucket_rows),
+                       "errors": sum(_is_error(row) for row in bucket_rows),
+                       "p50_ms": pct(latencies, 50), "p95_ms": pct(latencies, 95),
+                       "spend_inr": round(sum(row.cost_inr for row in bucket_rows), 6)})
 
     return {
-        "requests": n,
-        "error_rate": round(errors / n, 4) if n else 0.0,
-        "rejected_rate": round(rejected / n, 4) if n else 0.0,  # 4xx: limits, budgets, policy
-        "latency": _lat_stats(ok),
+        "requests": request_count,
+        "error_rate": round(errors / request_count, 4) if request_count else 0.0,
+        "rejected_rate": round(rejected / request_count, 4) if request_count else 0.0,  # 4xx: limits, budgets, policy
+        "latency": _lat_stats(successful_rows),
         "gateway_overhead": {"p50_ms": pct(overhead, 50), "p95_ms": pct(overhead, 95)},
         "ttft": {"p50_ms": pct(ttft, 50), "p95_ms": pct(ttft, 95)},
-        "spend_inr": round(sum(r.cost_inr for r in rows), 6),
-        "tokens": sum(r.total_tokens for r in rows),
-        "cache_hit_rate": round(sum(r.cache_hit for r in ok) / len(ok), 4) if ok else 0.0,
-        "fallback_rate": round(sum(r.fallback for r in ok) / len(ok), 4) if ok else 0.0,
+        "spend_inr": round(sum(row.cost_inr for row in rows), 6),
+        "tokens": sum(row.total_tokens for row in rows),
+        "cache_hit_rate": (round(sum(row.cache_hit for row in successful_rows) / len(successful_rows), 4)
+                           if successful_rows else 0.0),
+        "fallback_rate": (round(sum(row.fallback for row in successful_rows) / len(successful_rows), 4)
+                          if successful_rows else 0.0),
         "by_team": sorted(({
-            "team": t, "requests": len(rs), "spend_inr": round(sum(r.cost_inr for r in rs), 6),
-            "tokens": sum(r.total_tokens for r in rs),
-            "error_rate": round(sum(_is_error(r) for r in rs) / len(rs), 4),
-            **_lat_stats([r for r in rs if r.status == 200]),
-        } for t, rs in teams.items()), key=lambda x: -x["spend_inr"]),
+            "team": team_name, "requests": len(team_rows),
+            "spend_inr": round(sum(row.cost_inr for row in team_rows), 6),
+            "tokens": sum(row.total_tokens for row in team_rows),
+            "error_rate": round(sum(_is_error(row) for row in team_rows) / len(team_rows), 4),
+            **_lat_stats([row for row in team_rows if row.status == 200]),
+        } for team_name, team_rows in teams.items()), key=lambda team_summary: -team_summary["spend_inr"]),
         "by_provider": sorted(({
-            "provider": p, "served": len(v["served"]), "attempts": v["attempts"],
-            "attempt_failure_rate": round(v["failures"] / v["attempts"], 4) if v["attempts"] else 0.0,
-            "spend_inr": round(sum(r.cost_inr for r in v["served"]), 6),
-            **_lat_stats([r for r in v["served"] if r.status == 200]),
-        } for p, v in providers.items()), key=lambda x: -x["served"]),
+            "provider": provider_name, "served": len(provider_stats["served"]),
+            "attempts": provider_stats["attempts"],
+            "attempt_failure_rate": (round(provider_stats["failures"] / provider_stats["attempts"], 4)
+                                     if provider_stats["attempts"] else 0.0),
+            "spend_inr": round(sum(row.cost_inr for row in provider_stats["served"]), 6),
+            **_lat_stats([row for row in provider_stats["served"] if row.status == 200]),
+        } for provider_name, provider_stats in providers.items()),
+            key=lambda provider_summary: -provider_summary["served"]),
         "series": series,
     }
 
 
 async def load_rows(since: datetime, team: str | None = None) -> list:
-    q = select(Trace).where(Trace.ts >= since).order_by(Trace.ts.desc()).limit(MAX_ROWS)
+    query = select(Trace).where(Trace.ts >= since).order_by(Trace.ts.desc()).limit(MAX_ROWS)
     if team:
-        q = q.where(Trace.team_name == team)
-    async with SessionLocal() as s:
-        return list((await s.scalars(q)).all())
+        query = query.where(Trace.team_name == team)
+    async with SessionLocal() as session:
+        return list((await session.scalars(query)).all())
 
 
 @router.get("/api/metrics", dependencies=[Depends(require_admin)])
 async def metrics(request: Request, window: str = "1h", team: str | None = None):
-    span, bucket_s = WINDOWS.get(window, WINDOWS["1h"])
+    span, bucket_seconds = WINDOWS.get(window, WINDOWS["1h"])
     since = datetime.now(timezone.utc) - span
     rows = await load_rows(since, team)
-    out = {"window": window, "since": since.isoformat(), **summarize(rows, bucket_s, since)}
-    st = request.app.state
-    q = st.trace_queue
-    out["pipeline"] = {
-        "queue_lag": await q.lag() if hasattr(q, "lag") else len(getattr(q, "items", ())),
-        "dropped": getattr(q, "dropped", 0),
-        "written_by_inprocess_worker": st.trace_worker.written if st.trace_worker else None,
+    response = {"window": window, "since": since.isoformat(), **summarize(rows, bucket_seconds, since)}
+    app_state = request.app.state
+    trace_queue = app_state.trace_queue
+    response["pipeline"] = {
+        "queue_lag": await trace_queue.lag() if hasattr(trace_queue, "lag") else len(getattr(trace_queue, "items", ())),
+        "dropped": getattr(trace_queue, "dropped", 0),
+        "written_by_inprocess_worker": app_state.trace_worker.written if app_state.trace_worker else None,
     }
-    return out
+    return response
 
 
-def _trace_dict(t: Trace, full: bool) -> dict:
-    d = {c.name: getattr(t, c.name) for c in Trace.__table__.columns}
-    d["ts"] = t.ts.isoformat()
+def _trace_dict(trace: Trace, full: bool) -> dict:
+    trace_dict = {column.name: getattr(trace, column.name) for column in Trace.__table__.columns}
+    trace_dict["ts"] = trace.ts.isoformat()
     if not full:
-        for k in ("attempts", "pii", "request_preview", "response_preview"):
-            d.pop(k)
-    return d
+        for field in ("attempts", "pii", "request_preview", "response_preview"):
+            trace_dict.pop(field)
+    return trace_dict
 
 
 @router.get("/api/traces", dependencies=[Depends(require_admin)])
 async def list_traces(limit: int = Query(default=50, le=500), team: str | None = None,
                       session: str | None = None, errors_only: bool = False):
-    q = select(Trace).order_by(Trace.ts.desc()).limit(limit)
+    query = select(Trace).order_by(Trace.ts.desc()).limit(limit)
     if team:
-        q = q.where(Trace.team_name == team)
+        query = query.where(Trace.team_name == team)
     if session:
-        q = q.where(Trace.agent_session == session)
+        query = query.where(Trace.agent_session == session)
     if errors_only:
-        q = q.where(Trace.status >= 400)
-    async with SessionLocal() as s:
-        rows = (await s.scalars(q)).all()
-    return {"data": [_trace_dict(t, full=bool(session)) for t in rows]}
+        query = query.where(Trace.status >= 400)
+    async with SessionLocal() as db_session:
+        rows = (await db_session.scalars(query)).all()
+    return {"data": [_trace_dict(trace, full=bool(session)) for trace in rows]}
 
 
 @router.get("/api/traces/{trace_id}", dependencies=[Depends(require_admin)])
 async def get_trace(trace_id: str):
-    async with SessionLocal() as s:
-        t = await s.get(Trace, trace_id)
-    if t is None:
+    async with SessionLocal() as session:
+        trace = await session.get(Trace, trace_id)
+    if trace is None:
         raise openai_error(404, "Trace not found.", "not_found")
-    return _trace_dict(t, full=True)
+    return _trace_dict(trace, full=True)
 
 
 _DASHBOARD = Path(__file__).resolve().parent.parent / "static" / "dashboard.html"

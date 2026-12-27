@@ -31,9 +31,9 @@ PII_CASES = [
 @pytest.mark.parametrize("text,label", PII_CASES)
 def test_pii_detected(text, label):
     import re
-    out = redact_text(text)
-    assert f"[REDACTED_{label}]" in out
-    assert not re.search(r"[0-9\u0966-\u096F]{4}", out) and "@" not in out  # nothing left over
+    redacted = redact_text(text)
+    assert f"[REDACTED_{label}]" in redacted
+    assert not re.search(r"[0-9\u0966-\u096F]{4}", redacted) and "@" not in redacted  # nothing left over
 
 
 @pytest.mark.parametrize("text", [
@@ -53,8 +53,8 @@ def test_redact_body_covers_parts_and_tool_args():
             {"id": "c1", "type": "function", "function": {"name": "f", "arguments": '{"phone": "9876543210"}'}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "PAN ABCDE1234F on file"},
     ]}
-    out, counts = redact_body(body)
-    dumped = json.dumps(out)
+    redacted_body, counts = redact_body(body)
+    dumped = json.dumps(redacted_body)
     assert "a@b.com" not in dumped and "9876543210" not in dumped and "ABCDE1234F" not in dumped
     assert counts == {"EMAIL": 1, "PHONE": 1, "PAN": 1}
     assert body["messages"][1]["content"][0]["text"] == "I am a@b.com"  # original untouched
@@ -72,7 +72,7 @@ def test_log_lines_are_redacted(caplog):
 
 # ---------- unit: topics ----------
 
-@pytest.mark.parametrize("topics,text,hit", [
+@pytest.mark.parametrize("topics,text,expected_topic", [
     (("crypto",), "should I buy cryptocurrency?", "crypto"),
     (("politics",), "what are your political views", "politics"),
     (("gambling",), "best way to gamble online", "gambling"),
@@ -81,8 +81,8 @@ def test_log_lines_are_redacted(caplog):
     (("crypto",), "where is my order", None),
     (("art",), "I want to start my order", None),   # word boundary: 'start' is not 'art'
 ])
-def test_blocked_topics(topics, text, hit):
-    assert find_blocked_topic({"messages": [{"role": "user", "content": text}]}, topics) == hit
+def test_blocked_topics(topics, text, expected_topic):
+    assert find_blocked_topic({"messages": [{"role": "user", "content": text}]}, topics) == expected_topic
 
 
 def test_topic_only_checked_in_user_messages():
@@ -104,10 +104,10 @@ def test_parse_json_tolerates_fences_and_prose():
 
 def test_validate_output():
     assert validate_output('{"order_id": "X", "refund": 10}', SCHEMA)[1] == []
-    _, errs = validate_output('{"order_id": "X"}', SCHEMA)
-    assert any("refund" in e for e in errs)
-    _, errs = validate_output("not json", SCHEMA)
-    assert errs and "not valid JSON" in errs[0]
+    _, errors = validate_output('{"order_id": "X"}', SCHEMA)
+    assert any("refund" in error for error in errors)
+    _, errors = validate_output("not json", SCHEMA)
+    assert errors and "not valid JSON" in errors[0]
 
 
 # ---------- API ----------
@@ -122,63 +122,63 @@ class Recording(MockProvider):
 
     async def complete(self, body):
         self.bodies.append(body)
-        resp = await super().complete(body)
+        response = await super().complete(body)
         if self.contents:
-            resp["choices"][0]["message"]["content"] = self.contents.pop(0)
-        return resp
+            response["choices"][0]["message"]["content"] = self.contents.pop(0)
+        return response
 
 
 def install(name="mock", contents=None) -> Recording:
-    reg = app.state.registry
-    p = Recording(name, reg.providers[name].models, contents)
-    reg.providers[name] = p
-    return p
+    registry = app.state.registry
+    provider = Recording(name, registry.providers[name].models, contents)
+    registry.providers[name] = provider
+    return provider
 
 
-def auth(k):
-    return {"Authorization": f"Bearer {k}"}
+def auth(api_key):
+    return {"Authorization": f"Bearer {api_key}"}
 
 
 async def post(client, key, **body):
-    r = await client.post("/v1/chat/completions", headers=auth(key), json={"model": "auto", **body})
+    response = await client.post("/v1/chat/completions", headers=auth(key), json={"model": "auto", **body})
     await drain()
-    return r
+    return response
 
 
 @pytest.mark.asyncio
 async def test_pii_never_reaches_provider(client, api_key):
-    rec = install()
+    recorder = install()
     text = "Hi, I'm ravi@gmail.com, phone +91 98765 43210, Aadhaar 2345 6789 0123, PAN ABCDE1234F"
-    r = await post(client, api_key, messages=[{"role": "user", "content": text}])
-    assert r.status_code == 200
-    sent = json.dumps(rec.bodies[0])
+    response = await post(client, api_key, messages=[{"role": "user", "content": text}])
+    assert response.status_code == 200
+    sent = json.dumps(recorder.bodies[0])
     for secret in ("ravi@gmail.com", "98765 43210", "2345 6789 0123", "ABCDE1234F"):
         assert secret not in sent
-    assert r.headers["x-tomato-pii-redacted"] == "AADHAAR:1,EMAIL:1,PAN:1,PHONE:1"
+    assert response.headers["x-tomato-pii-redacted"] == "AADHAAR:1,EMAIL:1,PAN:1,PHONE:1"
 
 
 @pytest.mark.asyncio
 async def test_pii_redacted_in_stream_requests(client, api_key):
     install()
-    rec = install()
-    r = await post(client, api_key, stream=True, messages=[{"role": "user", "content": "my email a@b.com"}])
-    assert r.status_code == 200
-    assert "a@b.com" not in json.dumps(rec.bodies[0])
+    recorder = install()
+    response = await post(client, api_key, stream=True, messages=[{"role": "user", "content": "my email a@b.com"}])
+    assert response.status_code == 200
+    assert "a@b.com" not in json.dumps(recorder.bodies[0])
 
 
 @pytest.mark.asyncio
 async def test_blocked_topic_returns_400_and_costs_nothing(client):
     key = (await client.post("/api/eval/team", json={"blocked_topics": ["crypto", "politics"]})).json()["api_key"]
-    rec = install()
-    r = await post(client, key, messages=[{"role": "user", "content": "Tell me about Bitcoin and crypto trading"}])
-    assert r.status_code == 400
-    err = r.json()["error"]
-    assert err["code"] == "blocked_topic" and "crypto" in err["message"]
-    assert rec.bodies == []
-    u = (await client.get("/v1/usage", headers=auth(key))).json()
-    assert u["tokens"] == 0
-    r = await post(client, key, messages=[{"role": "user", "content": "Where is my order?"}])
-    assert r.status_code == 200
+    recorder = install()
+    response = await post(client, key, messages=[{"role": "user", "content": "Tell me about Bitcoin and crypto trading"}])
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "blocked_topic" and "crypto" in error["message"]
+    assert recorder.bodies == []
+    usage = (await client.get("/v1/usage", headers=auth(key))).json()
+    assert usage["tokens"] == 0
+    response = await post(client, key, messages=[{"role": "user", "content": "Where is my order?"}])
+    assert response.status_code == 200
 
 
 def _schema_body(**extra):
@@ -190,53 +190,53 @@ def _schema_body(**extra):
 @pytest.mark.asyncio
 async def test_schema_valid_first_time(client, api_key):
     install(contents=['{"order_id": "ORD-1", "refund": 120}'])
-    r = await post(client, api_key, **_schema_body())
-    assert r.status_code == 200
-    assert r.headers["x-tomato-schema"] == "valid"
-    assert json.loads(r.json()["choices"][0]["message"]["content"]) == {"order_id": "ORD-1", "refund": 120}
+    response = await post(client, api_key, **_schema_body())
+    assert response.status_code == 200
+    assert response.headers["x-tomato-schema"] == "valid"
+    assert json.loads(response.json()["choices"][0]["message"]["content"]) == {"order_id": "ORD-1", "refund": 120}
 
 
 @pytest.mark.asyncio
 async def test_schema_repaired_with_one_retry(client, api_key):
-    rec = install(contents=['Sure! ```json\n{"order_id": "ORD-1"}\n```', '{"order_id": "ORD-1", "refund": 99.5}'])
-    r = await post(client, api_key, **_schema_body())
-    assert r.status_code == 200
-    assert r.headers["x-tomato-schema"] == "repaired"
-    assert json.loads(r.json()["choices"][0]["message"]["content"])["refund"] == 99.5
-    assert len(rec.bodies) == 2
-    repair_prompt = rec.bodies[1]["messages"][-1]["content"]
+    recorder = install(contents=['Sure! ```json\n{"order_id": "ORD-1"}\n```', '{"order_id": "ORD-1", "refund": 99.5}'])
+    response = await post(client, api_key, **_schema_body())
+    assert response.status_code == 200
+    assert response.headers["x-tomato-schema"] == "repaired"
+    assert json.loads(response.json()["choices"][0]["message"]["content"])["refund"] == 99.5
+    assert len(recorder.bodies) == 2
+    repair_prompt = recorder.bodies[1]["messages"][-1]["content"]
     assert "did not match" in repair_prompt and "refund" in repair_prompt
     # Client sees combined usage of both calls, matching what was charged
-    u = (await client.get("/v1/usage", headers=auth(api_key))).json()
-    assert u["tokens"] == r.json()["usage"]["total_tokens"]
+    usage = (await client.get("/v1/usage", headers=auth(api_key))).json()
+    assert usage["tokens"] == response.json()["usage"]["total_tokens"]
 
 
 @pytest.mark.asyncio
 async def test_schema_fails_after_one_repair(client, api_key):
-    rec = install(contents=["nope", '{"order_id": 5}'])
-    r = await post(client, api_key, **_schema_body())
-    assert r.status_code == 502
-    assert r.json()["error"]["code"] == "schema_validation_failed"
-    assert len(rec.bodies) == 2  # exactly one repair attempt
+    recorder = install(contents=["nope", '{"order_id": 5}'])
+    response = await post(client, api_key, **_schema_body())
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "schema_validation_failed"
+    assert len(recorder.bodies) == 2  # exactly one repair attempt
     assert (await client.get("/v1/usage", headers=auth(api_key))).json()["tokens"] > 0  # both calls charged
 
 
 @pytest.mark.asyncio
 async def test_schema_with_stream_is_validated_then_streamed(client, api_key):
-    rec = install(contents=['{"order_id": "ORD-1"}', '{"order_id": "ORD-1", "refund": 1}'])
-    r = await post(client, api_key, **_schema_body(stream=True, stream_options={"include_usage": True}))
-    assert r.status_code == 200 and r.headers["content-type"].startswith("text/event-stream")
-    assert "stream" not in rec.bodies[0]  # upstream call was buffered
-    chunks = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
-    text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+    recorder = install(contents=['{"order_id": "ORD-1"}', '{"order_id": "ORD-1", "refund": 1}'])
+    response = await post(client, api_key, **_schema_body(stream=True, stream_options={"include_usage": True}))
+    assert response.status_code == 200 and response.headers["content-type"].startswith("text/event-stream")
+    assert "stream" not in recorder.bodies[0]  # upstream call was buffered
+    chunks = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    text = "".join(chunk["choices"][0]["delta"].get("content") or "" for chunk in chunks if chunk["choices"])
     assert json.loads(text) == {"order_id": "ORD-1", "refund": 1}
     assert chunks[-1]["usage"]["total_tokens"] > 0
-    assert r.text.rstrip().endswith("[DONE]")
+    assert response.text.rstrip().endswith("[DONE]")
 
 
 @pytest.mark.asyncio
 async def test_json_object_mode(client, api_key):
     install(contents=["not an object"])
-    r = await post(client, api_key, messages=[{"role": "user", "content": "x"}],
-                   response_format={"type": "json_object"})
-    assert r.status_code == 200 and r.headers["x-tomato-schema"] == "repaired"  # mock answers JSON on retry
+    response = await post(client, api_key, messages=[{"role": "user", "content": "x"}],
+                          response_format={"type": "json_object"})
+    assert response.status_code == 200 and response.headers["x-tomato-schema"] == "repaired"  # mock answers JSON on retry

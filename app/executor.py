@@ -45,76 +45,76 @@ def backoff_s(attempt: int, base_ms: int, cap_ms: int) -> float:
     return random.uniform(0, min(cap_ms, base_ms * (2 ** attempt))) / 1000
 
 
-async def execute(reg: Registry, breaker: CircuitBreaker, s: Settings, cands: list[ModelInfo],
+async def execute(registry: Registry, breaker: CircuitBreaker, settings: Settings, candidate_models: list[ModelInfo],
                   chaos: set[str], body: dict, call: Call):
     """Returns (result, model, attempts, breaker_state). Raises an OpenAI-style HTTPException
     when every candidate fails."""
     started = time.monotonic()
-    states = await breaker.admit(sorted({c.provider for c in cands}))
-    order = ([c for c in cands if states[c.provider].name != OPEN]
-             + [c for c in cands if states[c.provider].name == OPEN])
+    states = await breaker.admit(sorted({candidate.provider for candidate in candidate_models}))
+    order = ([candidate for candidate in candidate_models if states[candidate.provider].name != OPEN]
+             + [candidate for candidate in candidate_models if states[candidate.provider].name == OPEN])
 
     attempts: list[Attempt] = []
     down: set[str] = set()          # providers that failed provider-wide during this request
     tries = 0
-    last: ProviderError | None = None
+    last_error: ProviderError | None = None
 
-    for m in order:
-        st = states[m.provider]
-        if m.provider in chaos:
-            attempts.append(Attempt(m.provider, m.model, False, 503, "forced failure", note="chaos"))
+    for model in order:
+        breaker_state = states[model.provider]
+        if model.provider in chaos:
+            attempts.append(Attempt(model.provider, model.model, False, 503, "forced failure", note="chaos"))
             continue
-        if m.provider in down:
+        if model.provider in down:
             continue
-        note = "last_resort" if st.name == OPEN else ("probe" if st.name == "half_open" else None)
-        err: ProviderError | None = None
+        note = "last_resort" if breaker_state.name == OPEN else ("probe" if breaker_state.name == "half_open" else None)
+        failure: ProviderError | None = None
 
-        for i in range(s.retries_per_candidate + 1):
-            if tries >= s.max_attempts or time.monotonic() - started > s.request_deadline_s:
-                return _give_up(attempts, last)
-            if i:
-                await asyncio.sleep(backoff_s(i, s.backoff_base_ms, s.backoff_cap_ms))
+        for attempt_number in range(settings.retries_per_candidate + 1):
+            if tries >= settings.max_attempts or time.monotonic() - started > settings.request_deadline_s:
+                return _give_up(attempts, last_error)
+            if attempt_number:
+                await asyncio.sleep(backoff_s(attempt_number, settings.backoff_base_ms, settings.backoff_cap_ms))
             tries += 1
-            t0 = time.perf_counter()
+            attempt_started = time.perf_counter()
             try:
-                result = await call(reg.providers[m.provider], {**body, "model": m.model})
-            except ProviderError as e:
-                err = e
-            except Exception as e:  # adapter bug or bad upstream payload: treat as a 502
-                err = ProviderError(502, f"{type(e).__name__}: {e}")
+                result = await call(registry.providers[model.provider], {**body, "model": model.model})
+            except ProviderError as error:
+                failure = error
+            except Exception as error:  # adapter bug or bad upstream payload: treat as a 502
+                failure = ProviderError(502, f"{type(error).__name__}: {error}")
             else:
-                attempts.append(Attempt(m.provider, m.model, True, 200,
-                                        ms=int((time.perf_counter() - t0) * 1000), note=note))
-                await breaker.on_success(m.provider, st)
-                return result, m, attempts, st
+                attempts.append(Attempt(model.provider, model.model, True, 200,
+                                        ms=int((time.perf_counter() - attempt_started) * 1000), note=note))
+                await breaker.on_success(model.provider, breaker_state)
+                return result, model, attempts, breaker_state
 
-            last = err
-            attempts.append(Attempt(m.provider, m.model, False, err.status, err.message[:300],
-                                    int((time.perf_counter() - t0) * 1000), note))
-            if err.provider_down:
-                await breaker.on_failure(m.provider, st)
-            if not err.fallback:
-                raise openai_error(err.status, f"{m.provider} rejected the request: {err.message}",
+            last_error = failure
+            attempts.append(Attempt(model.provider, model.model, False, failure.status, failure.message[:300],
+                                    int((time.perf_counter() - attempt_started) * 1000), note))
+            if failure.provider_down:
+                await breaker.on_failure(model.provider, breaker_state)
+            if not failure.fallback:
+                raise openai_error(failure.status, f"{model.provider} rejected the request: {failure.message}",
                                    "upstream_bad_request")
-            if not err.retryable:
+            if not failure.retryable:
                 break
 
         # 5xx/timeouts after retries, or bad credentials: skip this provider's other models too.
         # 429 and 404 are per model, so other models on the same provider still get a try.
-        if err and (err.retryable or err.status in (401, 403)):
-            down.add(m.provider)
+        if failure and (failure.retryable or failure.status in (401, 403)):
+            down.add(model.provider)
 
-    return _give_up(attempts, last)
+    return _give_up(attempts, last_error)
 
 
-def _give_up(attempts: list[Attempt], last: ProviderError | None):
-    summary = "; ".join(f"{a.provider}/{a.model}: {a.status} {a.note or a.error or ''}".strip()
-                        for a in attempts) or "no candidates"
-    real = [a for a in attempts if a.note != "chaos"]
-    if real and all(a.status == 429 for a in real):
-        exc = openai_error(429, f"All providers are rate limited. Tried: {summary}",
-                           "upstream_rate_limited", "rate_limit_error", headers={"Retry-After": "5"})
+def _give_up(attempts: list[Attempt], last_error: ProviderError | None):
+    summary = "; ".join(f"{attempt.provider}/{attempt.model}: {attempt.status} {attempt.note or attempt.error or ''}".strip()
+                        for attempt in attempts) or "no candidates"
+    real_attempts = [attempt for attempt in attempts if attempt.note != "chaos"]
+    if real_attempts and all(attempt.status == 429 for attempt in real_attempts):
+        error = openai_error(429, f"All providers are rate limited. Tried: {summary}",
+                             "upstream_rate_limited", "rate_limit_error", headers={"Retry-After": "5"})
     else:
-        exc = openai_error(503, f"All providers failed. Tried: {summary}", "all_providers_failed")
-    exc.attempts = attempts  # recorded in the trace
-    raise exc
+        error = openai_error(503, f"All providers failed. Tried: {summary}", "all_providers_failed")
+    error.attempts = attempts  # recorded in the trace
+    raise error

@@ -19,66 +19,66 @@ def sse_events(text: str) -> list:
 
 
 async def test_eval_team_and_providers(client):
-    r = await client.post("/api/eval/team", json={"rpm": 5, "budget_inr": 10, "blocked_topics": ["crypto"]})
-    assert r.status_code == 200
-    assert r.json()["api_key"].startswith("tk-")
-    r = await client.post("/api/eval/team")  # body is optional
-    assert r.status_code == 200
-    r = await client.get("/api/eval/providers")
-    assert r.json() == {"providers": ["mock", "mock-b"]}
+    response = await client.post("/api/eval/team", json={"rpm": 5, "budget_inr": 10, "blocked_topics": ["crypto"]})
+    assert response.status_code == 200
+    assert response.json()["api_key"].startswith("tk-")
+    response = await client.post("/api/eval/team")  # body is optional
+    assert response.status_code == 200
+    response = await client.get("/api/eval/providers")
+    assert response.json() == {"providers": ["mock", "mock-b"]}
 
 
 async def test_auth_required(client):
-    r = await client.post("/v1/chat/completions", json={"model": "auto", "messages": []})
-    assert r.status_code == 401
-    assert r.json()["error"]["code"] == "invalid_api_key"
-    r = await client.post("/v1/chat/completions", headers=auth("tk-wrong"),
-                          json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
-    assert r.status_code == 401
+    response = await client.post("/v1/chat/completions", json={"model": "auto", "messages": []})
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+    response = await client.post("/v1/chat/completions", headers=auth("tk-wrong"),
+                                 json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]})
+    assert response.status_code == 401
 
 
 async def test_non_stream_auto_routes_by_policy(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key),
-                          json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]})
-    assert r.status_code == 200
-    body = r.json()
+    response = await client.post("/v1/chat/completions", headers=auth(api_key),
+                                 json={"model": "auto", "messages": [{"role": "user", "content": "hello"}]})
+    assert response.status_code == 200
+    body = response.json()
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["message"]["content"].startswith("Mock reply")
     assert body["usage"]["total_tokens"] > 0
-    assert r.headers["x-tomato-model"] == "mock-fast"  # cheapest policy
+    assert response.headers["x-tomato-model"] == "mock-fast"  # cheapest policy
 
 
 async def test_pinned_model(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key),
-                          json={"model": "mock-smart", "messages": [{"role": "user", "content": "hi"}]})
-    assert r.headers["x-tomato-provider"] == "mock-b"
+    response = await client.post("/v1/chat/completions", headers=auth(api_key),
+                                 json={"model": "mock-smart", "messages": [{"role": "user", "content": "hi"}]})
+    assert response.headers["x-tomato-provider"] == "mock-b"
 
 
 async def test_stream(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key), json={
+    response = await client.post("/v1/chat/completions", headers=auth(api_key), json={
         "model": "auto", "stream": True, "stream_options": {"include_usage": True},
         "messages": [{"role": "user", "content": "stream please"}]})
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/event-stream")
-    events = sse_events(r.text)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = sse_events(response.text)
     assert events[-1] == "[DONE]"
-    chunks = [json.loads(e) for e in events[:-1]]
-    text = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"])
+    chunks = [json.loads(event) for event in events[:-1]]
+    text = "".join(chunk["choices"][0]["delta"].get("content", "") for chunk in chunks if chunk["choices"])
     assert "stream please" in text
     assert chunks[-1]["usage"]["total_tokens"] > 0
 
 
 async def test_stream_hides_usage_chunk_unless_requested(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key), json={
+    response = await client.post("/v1/chat/completions", headers=auth(api_key), json={
         "model": "auto", "stream": True, "messages": [{"role": "user", "content": "x"}]})
-    chunks = [json.loads(e) for e in sse_events(r.text)[:-1]]
-    assert all(c["choices"] for c in chunks)
+    chunks = [json.loads(event) for event in sse_events(response.text)[:-1]]
+    assert all(chunk["choices"] for chunk in chunks)
 
 
 async def test_tool_calls_non_stream(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key), json={
+    response = await client.post("/v1/chat/completions", headers=auth(api_key), json={
         "model": "auto", "tools": TOOLS, "messages": [{"role": "user", "content": "where is my order"}]})
-    choice = r.json()["choices"][0]
+    choice = response.json()["choices"][0]
     assert choice["finish_reason"] == "tool_calls"
     call = choice["message"]["tool_calls"][0]
     assert call["function"]["name"] == "get_order"
@@ -86,24 +86,25 @@ async def test_tool_calls_non_stream(client, api_key):
 
 
 async def test_tool_calls_stream(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key), json={
+    response = await client.post("/v1/chat/completions", headers=auth(api_key), json={
         "model": "auto", "stream": True, "tools": TOOLS,
         "messages": [{"role": "user", "content": "where is my order"}]})
-    chunks = [json.loads(e) for e in sse_events(r.text)[:-1]]
-    deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
-    args = "".join(tc["function"].get("arguments", "") for d in deltas for tc in d.get("tool_calls", []))
-    assert json.loads(args)["order_id"]
+    chunks = [json.loads(event) for event in sse_events(response.text)[:-1]]
+    deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
+    arguments_text = "".join(tool_call["function"].get("arguments", "")
+                             for delta in deltas for tool_call in delta.get("tool_calls", []))
+    assert json.loads(arguments_text)["order_id"]
     assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
 
 
 async def test_bad_request(client, api_key):
-    r = await client.post("/v1/chat/completions", headers=auth(api_key), json={"model": "auto"})
-    assert r.status_code == 400
-    assert r.json()["error"]["type"] == "invalid_request_error"
+    response = await client.post("/v1/chat/completions", headers=auth(api_key), json={"model": "auto"})
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
 
 
 async def test_chaos_header_falls_back(client, api_key):
-    r = await client.post("/v1/chat/completions", headers={**auth(api_key), "X-Tomato-Chaos": "fail-provider=mock"},
-                          json={"model": "mock-fast", "messages": [{"role": "user", "content": "hi"}]})
-    assert r.status_code == 200
-    assert r.headers["x-tomato-provider"] == "mock-b"
+    response = await client.post("/v1/chat/completions", headers={**auth(api_key), "X-Tomato-Chaos": "fail-provider=mock"},
+                                 json={"model": "mock-fast", "messages": [{"role": "user", "content": "hi"}]})
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "mock-b"

@@ -9,26 +9,26 @@ from jsonschema import Draft202012Validator
 
 # ---------- PII ----------
 # Digits include Devanagari (०-९) so Hindi text like "मेरा नंबर ९८७६५ ४३२१० है" is caught too
-D = "[0-9\u0966-\u096F]"
-_SEP = r"[\s-]?"
+DIGIT = "[0-9\u0966-\u096F]"
+_OPTIONAL_SEPARATOR = r"[\s-]?"
 
 PII_PATTERNS: list[tuple[str, re.Pattern]] = [
     # Order matters: 12-digit Aadhaar before 10-digit phone, so a phone never eats part of one
-    ("AADHAAR", re.compile(rf"(?<!{D}){D}{{4}}{_SEP}{D}{{4}}{_SEP}{D}{{4}}(?!{D})")),
+    ("AADHAAR", re.compile(rf"(?<!{DIGIT}){DIGIT}{{4}}{_OPTIONAL_SEPARATOR}{DIGIT}{{4}}{_OPTIONAL_SEPARATOR}{DIGIT}{{4}}(?!{DIGIT})")),
     ("PAN", re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{5}[0-9]{4}[A-Za-z](?![A-Za-z0-9])")),
     ("EMAIL", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
     # Indian mobile: optional +91 / 0091 / 0 prefix, starts with 6-9, 10 digits, optional space or dash
-    ("PHONE", re.compile(rf"(?<!{D})(?:(?:\+|00)91{_SEP}|0)?[6-9\u096C-\u096F]{D}{{4}}{_SEP}{D}{{5}}(?!{D})")),
+    ("PHONE", re.compile(rf"(?<!{DIGIT})(?:(?:\+|00)91{_OPTIONAL_SEPARATOR}|0)?[6-9\u096C-\u096F]{DIGIT}{{4}}{_OPTIONAL_SEPARATOR}{DIGIT}{{5}}(?!{DIGIT})")),
     # Other international numbers in +CC form
     ("PHONE", re.compile(r"(?<![\w+])\+[1-9]\d{0,2}[\s-]?\d(?:[\s-]?\d){6,11}(?!\d)")),
 ]
 
 
 def redact_text(text: str, counts: Counter | None = None) -> str:
-    for label, pat in PII_PATTERNS:
-        text, n = pat.subn(f"[REDACTED_{label}]", text)
-        if n and counts is not None:
-            counts[label] += n
+    for label, pattern in PII_PATTERNS:
+        text, replacement_count = pattern.subn(f"[REDACTED_{label}]", text)
+        if replacement_count and counts is not None:
+            counts[label] += replacement_count
     return text
 
 
@@ -36,23 +36,23 @@ def _redact_content(content, counts: Counter):
     if isinstance(content, str):
         return redact_text(content, counts)
     if isinstance(content, list):  # multi-part content: only text parts carry PII
-        return [{**p, "text": redact_text(p["text"], counts)}
-                if isinstance(p, dict) and isinstance(p.get("text"), str) else p for p in content]
+        return [{**part, "text": redact_text(part["text"], counts)}
+                if isinstance(part, dict) and isinstance(part.get("text"), str) else part for part in content]
     return content
 
 
 def redact_body(body: dict) -> tuple[dict, Counter]:
     """Copy of the request with PII masked in every message and tool-call argument."""
     counts: Counter = Counter()
-    out = copy.deepcopy(body)
-    for m in out.get("messages", []):
-        if "content" in m:
-            m["content"] = _redact_content(m["content"], counts)
-        for tc in m.get("tool_calls") or ():
-            fn = tc.get("function") or {}
-            if isinstance(fn.get("arguments"), str):
-                fn["arguments"] = redact_text(fn["arguments"], counts)
-    return out, counts
+    redacted_body = copy.deepcopy(body)
+    for message in redacted_body.get("messages", []):
+        if "content" in message:
+            message["content"] = _redact_content(message["content"], counts)
+        for tool_call in message.get("tool_calls") or ():
+            function = tool_call.get("function") or {}
+            if isinstance(function.get("arguments"), str):
+                function["arguments"] = redact_text(function["arguments"], counts)
+    return redacted_body, counts
 
 
 class RedactingFilter(logging.Filter):
@@ -60,18 +60,18 @@ class RedactingFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
-            msg = record.getMessage()
+            message = record.getMessage()
         except Exception:
             return True
-        record.msg, record.args = redact_text(msg), None
+        record.msg, record.args = redact_text(message), None
         return True
 
 
 def install_log_redaction() -> None:
-    f = RedactingFilter()
+    redacting_filter = RedactingFilter()
     for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
-        for h in logging.getLogger(name).handlers:
-            h.addFilter(f)
+        for handler in logging.getLogger(name).handlers:
+            handler.addFilter(redacting_filter)
 
 
 # ---------- blocked topics ----------
@@ -79,9 +79,9 @@ _SUFFIXES = ("ations", "ation", "ically", "ical", "ings", "ing", "ies", "ers", "
 
 
 def _stem(word: str) -> str:
-    for suf in _SUFFIXES:
-        if word.endswith(suf) and len(word) - len(suf) >= 4:
-            return word[: -len(suf)]
+    for suffix in _SUFFIXES:
+        if word.endswith(suffix) and len(word) - len(suffix) >= 4:
+            return word[: -len(suffix)]
     if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
         return word[:-1]  # short plurals: tips -> tip
     return word
@@ -89,7 +89,7 @@ def _stem(word: str) -> str:
 
 def _topic_pattern(topic: str) -> re.Pattern:
     """'politics' -> matches politics, political, politician. 'stock tips' -> stock tip(s)."""
-    words = [_stem(w) for w in re.findall(r"\w+", topic.lower())]
+    words = [_stem(word) for word in re.findall(r"\w+", topic.lower())]
     return re.compile(r"\b" + r"\w*[\s\-_]+".join(map(re.escape, words)) + r"\w*", re.IGNORECASE)
 
 
@@ -97,7 +97,7 @@ def _texts(content) -> list[str]:
     if isinstance(content, str):
         return [content]
     if isinstance(content, list):
-        return [p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        return [part["text"] for part in content if isinstance(part, dict) and isinstance(part.get("text"), str)]
     return []
 
 
@@ -105,8 +105,8 @@ def find_blocked_topic(body: dict, topics: tuple[str, ...]) -> str | None:
     """Returns the first blocked topic a user message mentions."""
     if not topics:
         return None
-    user_text = "\n".join(t for m in body.get("messages", []) if m.get("role") == "user"
-                          for t in _texts(m.get("content")))
+    user_text = "\n".join(text for message in body.get("messages", []) if message.get("role") == "user"
+                          for text in _texts(message.get("content")))
     for topic in topics:
         if topic.strip() and _topic_pattern(topic).search(user_text):
             return topic
@@ -116,10 +116,10 @@ def find_blocked_topic(body: dict, topics: tuple[str, ...]) -> str | None:
 # ---------- JSON-schema output ----------
 def output_schema(body: dict) -> dict | None:
     """Schema the response must match, from response_format. json_object means 'any object'."""
-    rf = body.get("response_format") or {}
-    if rf.get("type") == "json_schema":
-        return (rf.get("json_schema") or {}).get("schema") or {"type": "object"}
-    if rf.get("type") == "json_object":
+    response_format = body.get("response_format") or {}
+    if response_format.get("type") == "json_schema":
+        return (response_format.get("json_schema") or {}).get("schema") or {"type": "object"}
+    if response_format.get("type") == "json_object":
         return {"type": "object"}
     return None
 
@@ -131,8 +131,8 @@ def parse_json(text: str | None):
     """Parses model output, tolerating ```json fences and prose around one JSON object."""
     if not text:
         raise ValueError("empty output")
-    m = _FENCE.match(text)
-    candidate = m.group(1) if m else text.strip()
+    fence_match = _FENCE.match(text)
+    candidate = fence_match.group(1) if fence_match else text.strip()
     try:
         return json.loads(candidate)
     except ValueError:
@@ -146,10 +146,10 @@ def validate_output(text: str | None, schema: dict) -> tuple[object | None, list
     """Returns (parsed, errors). Empty errors means valid."""
     try:
         data = parse_json(text)
-    except ValueError as e:
-        return None, [f"not valid JSON: {e}"]
-    errors = [f"{'/'.join(map(str, e.absolute_path)) or '$'}: {e.message}"
-              for e in Draft202012Validator(schema).iter_errors(data)]
+    except ValueError as error:
+        return None, [f"not valid JSON: {error}"]
+    errors = [f"{'/'.join(map(str, validation_error.absolute_path)) or '$'}: {validation_error.message}"
+              for validation_error in Draft202012Validator(schema).iter_errors(data)]
     return data, errors[:10]
 
 

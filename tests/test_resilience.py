@@ -10,7 +10,7 @@ from app.providers.base import ProviderError
 from app.providers.mock import MockProvider
 
 pytestmark = pytest.mark.asyncio
-MSG = [{"role": "user", "content": "hi"}]
+MESSAGES = [{"role": "user", "content": "hi"}]
 
 
 class Scripted(MockProvider):
@@ -34,18 +34,18 @@ class Scripted(MockProvider):
 
 
 def install(name, script, then="ok") -> Scripted:
-    reg = app.state.registry
-    p = Scripted(name, reg.providers[name].models, script, then)
-    reg.providers[name] = p
-    return p
+    registry = app.state.registry
+    provider = Scripted(name, registry.providers[name].models, script, then)
+    registry.providers[name] = provider
+    return provider
 
 
 async def chat(client, key, chaos=None, stream=False, model="auto"):
-    h = {"Authorization": f"Bearer {key}"}
+    headers = {"Authorization": f"Bearer {key}"}
     if chaos:
-        h["X-Tomato-Chaos"] = chaos
-    return await client.post("/v1/chat/completions", headers=h,
-                             json={"model": model, "messages": MSG, "stream": stream})
+        headers["X-Tomato-Chaos"] = chaos
+    return await client.post("/v1/chat/completions", headers=headers,
+                             json={"model": model, "messages": MESSAGES, "stream": stream})
 
 
 async def breakers(client):
@@ -55,24 +55,24 @@ async def breakers(client):
 # ---- chaos header ----
 
 async def test_chaos_falls_back_to_other_provider(client, api_key):
-    r = await chat(client, api_key, chaos="fail-provider=mock")
-    assert r.status_code == 200
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    assert r.headers["x-tomato-fallback"] == "true"
+    response = await chat(client, api_key, chaos="fail-provider=mock")
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    assert response.headers["x-tomato-fallback"] == "true"
 
 
 async def test_chaos_stream_falls_back(client, api_key):
-    r = await chat(client, api_key, chaos="fail-provider=mock", stream=True)
-    assert r.status_code == 200
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    assert r.text.rstrip().endswith("data: [DONE]")
+    response = await chat(client, api_key, chaos="fail-provider=mock", stream=True)
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    assert response.text.rstrip().endswith("data: [DONE]")
 
 
 async def test_chaos_on_all_providers_returns_503(client, api_key):
-    r = await chat(client, api_key, chaos="fail-provider=mock,mock-b")
-    assert r.status_code == 503
-    assert r.json()["error"]["code"] == "all_providers_failed"
-    assert "x-request-id" in r.headers
+    response = await chat(client, api_key, chaos="fail-provider=mock,mock-b")
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "all_providers_failed"
+    assert "x-request-id" in response.headers
 
 
 async def test_chaos_does_not_trip_breaker(client, api_key):
@@ -84,96 +84,96 @@ async def test_chaos_does_not_trip_breaker(client, api_key):
 # ---- retries and fallback ----
 
 async def test_5xx_retried_on_same_provider(client, api_key):
-    p = install("mock", [500])
-    r = await chat(client, api_key)
-    assert r.status_code == 200
-    assert r.headers["x-tomato-provider"] == "mock"
-    assert p.calls == 2
+    provider = install("mock", [500])
+    response = await chat(client, api_key)
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "mock"
+    assert provider.calls == 2
 
 
 async def test_5xx_twice_falls_back(client, api_key):
-    p = install("mock", [502, 503])
-    r = await chat(client, api_key)
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    assert r.headers["x-tomato-attempts"] == "3"
-    assert p.calls == 2
+    provider = install("mock", [502, 503])
+    response = await chat(client, api_key)
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    assert response.headers["x-tomato-attempts"] == "3"
+    assert provider.calls == 2
 
 
 async def test_429_falls_back_without_retry(client, api_key):
-    p = install("mock", [429])
-    r = await chat(client, api_key)
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    assert p.calls == 1
+    provider = install("mock", [429])
+    response = await chat(client, api_key)
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    assert provider.calls == 1
 
 
 async def test_all_429_returns_429(client, api_key):
     install("mock", [], then=429)
     install("mock-b", [], then=429)
-    r = await chat(client, api_key)
-    assert r.status_code == 429
-    assert r.headers["retry-after"]
-    assert r.json()["error"]["type"] == "rate_limit_error"
+    response = await chat(client, api_key)
+    assert response.status_code == 429
+    assert response.headers["retry-after"]
+    assert response.json()["error"]["type"] == "rate_limit_error"
 
 
 async def test_400_is_not_retried_or_fallen_back(client, api_key):
-    p = install("mock", [400])
-    b = install("mock-b", [])
-    r = await chat(client, api_key)
-    assert r.status_code == 400
-    assert p.calls == 1 and b.calls == 0
+    primary_provider = install("mock", [400])
+    secondary_provider = install("mock-b", [])
+    response = await chat(client, api_key)
+    assert response.status_code == 400
+    assert primary_provider.calls == 1 and secondary_provider.calls == 0
 
 
 async def test_timeout_falls_back(client, api_key, monkeypatch):
     monkeypatch.setattr(app.state.settings, "upstream_timeout_s", 0.05)
     install("mock", [], then="hang")
-    r = await chat(client, api_key)
-    assert r.status_code == 200
-    assert r.headers["x-tomato-provider"] == "mock-b"
+    response = await chat(client, api_key)
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "mock-b"
 
 
 async def test_stream_first_token_timeout_falls_back(client, api_key, monkeypatch):
     monkeypatch.setattr(app.state.settings, "first_token_timeout_s", 0.05)
     install("mock", [], then="hang")
-    r = await chat(client, api_key, stream=True)
-    assert r.status_code == 200
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    chunks = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: {")]
-    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+    response = await chat(client, api_key, stream=True)
+    assert response.status_code == 200
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    chunks = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    assert "".join(chunk["choices"][0]["delta"].get("content", "") for chunk in chunks)
 
 
 async def test_pinned_model_falls_back(client, api_key):
     install("mock-b", [], then=503)
-    r = await chat(client, api_key, model="mock-smart")
-    assert r.status_code == 200
-    assert r.headers["x-tomato-model"] == "mock-fast"
+    response = await chat(client, api_key, model="mock-smart")
+    assert response.status_code == 200
+    assert response.headers["x-tomato-model"] == "mock-fast"
 
 
 # ---- circuit breaker ----
 
 async def test_breaker_opens_then_skips_provider(client, api_key):
-    p = install("mock", [], then=500)
+    provider = install("mock", [], then=500)
     await chat(client, api_key)          # 2 failures (attempt + retry)
     await chat(client, api_key)          # 3rd failure opens the breaker
     assert (await breakers(client))["mock"]["state"] == "open"
-    calls = p.calls
-    r = await chat(client, api_key)
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    assert p.calls == calls              # open provider not called
+    calls_before = provider.calls
+    response = await chat(client, api_key)
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    assert provider.calls == calls_before  # open provider not called
 
 
 async def test_breaker_half_open_probe_success_closes(client, api_key):
     now = [1000.0]
     app.state.breaker.clock = lambda: now[0]
-    p = install("mock", [500, 500, 500, 500])
+    provider = install("mock", [500, 500, 500, 500])
     await chat(client, api_key)
     await chat(client, api_key)
     assert (await breakers(client))["mock"]["state"] == "open"
     now[0] += app.state.settings.breaker_cooldown_s + 1
     assert (await breakers(client))["mock"]["state"] == "half_open"
-    calls = p.calls
-    r = await chat(client, api_key)      # this request is the probe, script is now 'ok'
-    assert r.headers["x-tomato-provider"] == "mock"
-    assert p.calls == calls + 1
+    calls_before = provider.calls
+    response = await chat(client, api_key)      # this request is the probe, script is now 'ok'
+    assert response.headers["x-tomato-provider"] == "mock"
+    assert provider.calls == calls_before + 1
     assert (await breakers(client))["mock"]["state"] == "closed"
 
 
@@ -184,22 +184,22 @@ async def test_breaker_half_open_probe_failure_reopens(client, api_key):
     await chat(client, api_key)
     await chat(client, api_key)
     now[0] += app.state.settings.breaker_cooldown_s + 1
-    r = await chat(client, api_key)      # probe fails, request still served by mock-b
-    assert r.headers["x-tomato-provider"] == "mock-b"
-    b = await breakers(client)
-    assert b["mock"]["state"] == "open" and b["mock"]["retry_in_s"] > 0
+    response = await chat(client, api_key)      # probe fails, request still served by mock-b
+    assert response.headers["x-tomato-provider"] == "mock-b"
+    breaker_states = await breakers(client)
+    assert breaker_states["mock"]["state"] == "open" and breaker_states["mock"]["retry_in_s"] > 0
 
 
 async def test_all_breakers_open_still_tries_last_resort(client, api_key):
-    a = install("mock", [], then=500)
-    b_ = install("mock-b", [], then=500)
+    primary_provider = install("mock", [], then=500)
+    secondary_provider = install("mock-b", [], then=500)
     for _ in range(2):
         assert (await chat(client, api_key)).status_code == 503
-    b = await breakers(client)
-    assert b["mock"]["state"] == "open" and b["mock-b"]["state"] == "open"
-    a.then = b_.then = "ok"              # providers recover while breakers are still open
-    r = await chat(client, api_key)
-    assert r.status_code == 200
+    breaker_states = await breakers(client)
+    assert breaker_states["mock"]["state"] == "open" and breaker_states["mock-b"]["state"] == "open"
+    primary_provider.then = secondary_provider.then = "ok"  # providers recover while breakers are still open
+    response = await chat(client, api_key)
+    assert response.status_code == 200
     assert (await breakers(client))["mock"]["state"] == "closed"
 
 
@@ -207,18 +207,18 @@ async def test_all_breakers_open_still_tries_last_resort(client, api_key):
 
 async def _cycle(store):
     now = [0.0]
-    cb = CircuitBreaker(store, threshold=2, cooldown_s=10, clock=lambda: now[0])
-    st = (await cb.admit(["p"]))["p"]
-    assert st.name == "closed"
-    await cb.on_failure("p", st)
-    await cb.on_failure("p", st)
-    assert (await cb.admit(["p"]))["p"].name == "open"
+    breaker = CircuitBreaker(store, threshold=2, cooldown_s=10, clock=lambda: now[0])
+    state = (await breaker.admit(["p"]))["p"]
+    assert state.name == "closed"
+    await breaker.on_failure("p", state)
+    await breaker.on_failure("p", state)
+    assert (await breaker.admit(["p"]))["p"].name == "open"
     now[0] = 11
-    probe = (await cb.admit(["p"]))["p"]
+    probe = (await breaker.admit(["p"]))["p"]
     assert probe.name == "half_open"
-    assert (await cb.admit(["p"]))["p"].name == "open"  # only one probe at a time
-    await cb.on_success("p", probe)
-    assert (await cb.admit(["p"]))["p"].name == "closed"
+    assert (await breaker.admit(["p"]))["p"].name == "open"  # only one probe at a time
+    await breaker.on_success("p", probe)
+    assert (await breaker.admit(["p"]))["p"].name == "closed"
 
 
 async def test_memory_store_cycle():
@@ -227,19 +227,19 @@ async def test_memory_store_cycle():
 
 async def test_redis_store_cycle():
     import redis.asyncio as aioredis
-    r = aioredis.from_url("redis://localhost:6379/15")
+    redis_client = aioredis.from_url("redis://localhost:6379/15")
     try:
-        await r.ping()
+        await redis_client.ping()
     except Exception:
         pytest.skip("redis not running")
     prefix = "test-cb-" + uuid.uuid4().hex[:8]
     try:
-        await _cycle(RedisStore(r, prefix))
+        await _cycle(RedisStore(redis_client, prefix))
     finally:
-        keys = await r.keys(prefix + ":*")
+        keys = await redis_client.keys(prefix + ":*")
         if keys:
-            await r.delete(*keys)
-        await r.aclose()
+            await redis_client.delete(*keys)
+        await redis_client.aclose()
 
 
 async def test_redis_down_falls_back_to_memory():

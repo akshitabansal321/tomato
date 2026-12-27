@@ -9,17 +9,17 @@ def _chars(value) -> int:
 
 def estimate_prompt_tokens(body: dict) -> int:
     """~4 chars per token plus per-message overhead. Only used to size reservations."""
-    total = sum(4 + _chars(m.get("content")) // 4 for m in body.get("messages", []))
+    total = sum(4 + _chars(message.get("content")) // 4 for message in body.get("messages", []))
     if body.get("tools"):
         total += _chars(body["tools"]) // 4
     return max(1, total)
 
 
 def requested_completion_tokens(body: dict, default: int) -> int:
-    for k in ("max_completion_tokens", "max_tokens"):
-        v = body.get(k)
-        if isinstance(v, int) and v > 0:
-            return v
+    for field in ("max_completion_tokens", "max_tokens"):
+        value = body.get(field)
+        if isinstance(value, int) and value > 0:
+            return value
     return default
 
 
@@ -38,7 +38,7 @@ def from_provider(usage: dict | None) -> Usage | None:
     """Uses the provider's own counts so accounting matches their bill."""
     if not usage:
         return None
-    pt, ct = usage.get("prompt_tokens"), usage.get("completion_tokens")
-    if pt is None and ct is None:
+    prompt_tokens, completion_tokens = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    if prompt_tokens is None and completion_tokens is None:
         return None
-    return Usage(int(pt or 0), int(ct or 0), "provider")
+    return Usage(int(prompt_tokens or 0), int(completion_tokens or 0), "provider")

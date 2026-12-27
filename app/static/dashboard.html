@@ -61,80 +61,80 @@
 <script>
 const token = new URLSearchParams(location.search).get("token");
 const api = (path) => fetch(path + (token ? (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token) : ""))
-  .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
-const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const inr = (x) => x == null ? "–" : (x >= 1 ? "₹" + x.toFixed(2) : "₹" + Number(x).toPrecision(3));
-const ms = (x) => x == null ? "–" : x.toFixed(x < 10 ? 1 : 0) + " ms";
-const pctf = (x) => (x * 100).toFixed(1) + "%";
+  .then(response => { if (!response.ok) throw new Error(response.status); return response.json(); });
+const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, char => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[char]));
+const formatInr = (value) => value == null ? "–" : (value >= 1 ? "₹" + value.toFixed(2) : "₹" + Number(value).toPrecision(3));
+const formatMs = (value) => value == null ? "–" : value.toFixed(value < 10 ? 1 : 0) + " ms";
+const formatPercent = (value) => (value * 100).toFixed(1) + "%";
 let latChart, reqChart;
 
 function kpi(label, value, sub = "") {
-  return `<div class="card kpi"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div><div class="sub">${esc(sub)}</div></div>`;
+  return `<div class="card kpi"><div class="label">${escapeHtml(label)}</div><div class="value">${escapeHtml(value)}</div><div class="sub">${escapeHtml(sub)}</div></div>`;
 }
 
-function table(el, cols, rows, onClick) {
-  el.innerHTML = "<tr>" + cols.map(c => `<th class="${c.num ? "num" : ""}">${esc(c.h)}</th>`).join("") + "</tr>" +
-    (rows.length ? rows.map((r, i) => `<tr class="${onClick ? "click" : ""}" data-i="${i}">` +
-      cols.map(c => `<td class="${c.num ? "num" : ""}">${c.html ? c.f(r) : esc(c.f(r))}</td>`).join("") + "</tr>").join("")
-      : `<tr><td class="muted" colspan="${cols.length}">No data in this window</td></tr>`);
-  if (onClick) el.querySelectorAll("tr.click").forEach(tr => tr.onclick = () => onClick(rows[tr.dataset.i]));
+function table(tableElement, columns, rows, onClick) {
+  tableElement.innerHTML = "<tr>" + columns.map(column => `<th class="${column.num ? "num" : ""}">${escapeHtml(column.h)}</th>`).join("") + "</tr>" +
+    (rows.length ? rows.map((row, index) => `<tr class="${onClick ? "click" : ""}" data-i="${index}">` +
+      columns.map(column => `<td class="${column.num ? "num" : ""}">${column.html ? column.f(row) : escapeHtml(column.f(row))}</td>`).join("") + "</tr>").join("")
+      : `<tr><td class="muted" colspan="${columns.length}">No data in this window</td></tr>`);
+  if (onClick) tableElement.querySelectorAll("tr.click").forEach(tableRow => tableRow.onclick = () => onClick(rows[tableRow.dataset.i]));
 }
 
-function line(canvas, chart, labels, sets) {
-  if (chart) { chart.data.labels = labels; chart.data.datasets.forEach((d, i) => d.data = sets[i].data); chart.update("none"); return chart; }
-  return new Chart(canvas, { type: "line", data: { labels, datasets: sets.map(s => ({ ...s, tension: .25, pointRadius: 0, borderWidth: 2, spanGaps: true })) },
+function line(canvas, chart, labels, datasets) {
+  if (chart) { chart.data.labels = labels; chart.data.datasets.forEach((dataset, index) => dataset.data = datasets[index].data); chart.update("none"); return chart; }
+  return new Chart(canvas, { type: "line", data: { labels, datasets: datasets.map(dataset => ({ ...dataset, tension: .25, pointRadius: 0, borderWidth: 2, spanGaps: true })) },
     options: { animation: false, maintainAspectRatio: false, plugins: { legend: { labels: { color: "#8b93a7" } } },
       scales: { x: { ticks: { color: "#8b93a7", maxTicksLimit: 8 }, grid: { color: "#2a2f3a" } }, y: { beginAtZero: true, ticks: { color: "#8b93a7" }, grid: { color: "#2a2f3a" } } } } });
 }
 
 async function load() {
-  const w = document.getElementById("window").value, team = document.getElementById("team").value;
-  const q = `window=${w}` + (team ? `&team=${encodeURIComponent(team)}` : "");
-  const [m, t] = await Promise.all([api(`/api/metrics?${q}`), api(`/api/traces?limit=50` + (team ? `&team=${encodeURIComponent(team)}` : ""))]);
-  document.getElementById("since").textContent = "since " + new Date(m.since).toLocaleString();
+  const windowName = document.getElementById("window").value, team = document.getElementById("team").value;
+  const queryString = `window=${windowName}` + (team ? `&team=${encodeURIComponent(team)}` : "");
+  const [metrics, traces] = await Promise.all([api(`/api/metrics?${queryString}`), api(`/api/traces?limit=50` + (team ? `&team=${encodeURIComponent(team)}` : ""))]);
+  document.getElementById("since").textContent = "since " + new Date(metrics.since).toLocaleString();
 
   document.getElementById("kpis").innerHTML =
-    kpi("Requests", m.requests, `${m.tokens.toLocaleString()} tokens`) +
-    kpi("p50 latency", ms(m.latency.p50_ms), `TTFT p50 ${ms(m.ttft.p50_ms)}`) +
-    kpi("p95 latency", ms(m.latency.p95_ms), `TTFT p95 ${ms(m.ttft.p95_ms)}`) +
-    kpi("Gateway overhead p95", ms(m.gateway_overhead.p95_ms), "provider time excluded") +
-    kpi("Error rate", pctf(m.error_rate), `4xx rejected ${pctf(m.rejected_rate)}`) +
-    kpi("Spend", inr(m.spend_inr), "at list price") +
-    kpi("Fallback rate", pctf(m.fallback_rate), `cache hits ${pctf(m.cache_hit_rate)}`) +
-    kpi("Trace queue lag", m.pipeline.queue_lag ?? "–", `dropped ${m.pipeline.dropped}`);
+    kpi("Requests", metrics.requests, `${metrics.tokens.toLocaleString()} tokens`) +
+    kpi("p50 latency", formatMs(metrics.latency.p50_ms), `TTFT p50 ${formatMs(metrics.ttft.p50_ms)}`) +
+    kpi("p95 latency", formatMs(metrics.latency.p95_ms), `TTFT p95 ${formatMs(metrics.ttft.p95_ms)}`) +
+    kpi("Gateway overhead p95", formatMs(metrics.gateway_overhead.p95_ms), "provider time excluded") +
+    kpi("Error rate", formatPercent(metrics.error_rate), `4xx rejected ${formatPercent(metrics.rejected_rate)}`) +
+    kpi("Spend", formatInr(metrics.spend_inr), "at list price") +
+    kpi("Fallback rate", formatPercent(metrics.fallback_rate), `cache hits ${formatPercent(metrics.cache_hit_rate)}`) +
+    kpi("Trace queue lag", metrics.pipeline.queue_lag ?? "–", `dropped ${metrics.pipeline.dropped}`);
 
-  const labels = m.series.map(s => new Date(s.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  const labels = metrics.series.map(point => new Date(point.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
   latChart = line(document.getElementById("latChart"), latChart, labels, [
-    { label: "p50 ms", data: m.series.map(s => s.p50_ms), borderColor: "#30a46c" },
-    { label: "p95 ms", data: m.series.map(s => s.p95_ms), borderColor: "#f5a524" }]);
+    { label: "p50 ms", data: metrics.series.map(point => point.p50_ms), borderColor: "#30a46c" },
+    { label: "p95 ms", data: metrics.series.map(point => point.p95_ms), borderColor: "#f5a524" }]);
   reqChart = line(document.getElementById("reqChart"), reqChart, labels, [
-    { label: "requests", data: m.series.map(s => s.requests), borderColor: "#7c8cff" },
-    { label: "errors", data: m.series.map(s => s.errors), borderColor: "#e5484d" }]);
+    { label: "requests", data: metrics.series.map(point => point.requests), borderColor: "#7c8cff" },
+    { label: "errors", data: metrics.series.map(point => point.errors), borderColor: "#e5484d" }]);
 
   table(document.getElementById("teams"), [
-    { h: "Team", f: r => r.team }, { h: "Requests", f: r => r.requests, num: 1 }, { h: "Tokens", f: r => r.tokens.toLocaleString(), num: 1 },
-    { h: "Spend", f: r => inr(r.spend_inr), num: 1 }, { h: "p95", f: r => ms(r.p95_ms), num: 1 }, { h: "Errors", f: r => pctf(r.error_rate), num: 1 }], m.by_team);
+    { h: "Team", f: row => row.team }, { h: "Requests", f: row => row.requests, num: 1 }, { h: "Tokens", f: row => row.tokens.toLocaleString(), num: 1 },
+    { h: "Spend", f: row => formatInr(row.spend_inr), num: 1 }, { h: "p95", f: row => formatMs(row.p95_ms), num: 1 }, { h: "Errors", f: row => formatPercent(row.error_rate), num: 1 }], metrics.by_team);
   table(document.getElementById("providers"), [
-    { h: "Provider", f: r => r.provider }, { h: "Served", f: r => r.served, num: 1 }, { h: "Attempts", f: r => r.attempts, num: 1 },
-    { h: "Attempt failures", f: r => pctf(r.attempt_failure_rate), num: 1 }, { h: "p50", f: r => ms(r.p50_ms), num: 1 },
-    { h: "p95", f: r => ms(r.p95_ms), num: 1 }, { h: "Spend", f: r => inr(r.spend_inr), num: 1 }], m.by_provider);
+    { h: "Provider", f: row => row.provider }, { h: "Served", f: row => row.served, num: 1 }, { h: "Attempts", f: row => row.attempts, num: 1 },
+    { h: "Attempt failures", f: row => formatPercent(row.attempt_failure_rate), num: 1 }, { h: "p50", f: row => formatMs(row.p50_ms), num: 1 },
+    { h: "p95", f: row => formatMs(row.p95_ms), num: 1 }, { h: "Spend", f: row => formatInr(row.spend_inr), num: 1 }], metrics.by_provider);
 
-  const sel = document.getElementById("team"), current = sel.value;
-  const names = new Set([...sel.options].map(o => o.value));
-  m.by_team.forEach(r => { if (!names.has(r.team)) sel.add(new Option(r.team, r.team)); });
-  sel.value = current;
+  const teamSelect = document.getElementById("team"), current = teamSelect.value;
+  const names = new Set([...teamSelect.options].map(option => option.value));
+  metrics.by_team.forEach(row => { if (!names.has(row.team)) teamSelect.add(new Option(row.team, row.team)); });
+  teamSelect.value = current;
 
   table(document.getElementById("traces"), [
-    { h: "Time", f: r => new Date(r.ts).toLocaleTimeString() }, { h: "Team", f: r => r.team_name },
-    { h: "Status", html: 1, f: r => `<span class="pill ${r.status === 200 && !r.error_code ? "ok" : r.status < 500 && r.error_code !== "midstream_error" ? "warn" : "err"}">${esc(r.status)}${r.error_code ? " " + esc(r.error_code) : ""}</span>` },
-    { h: "Route", f: r => (r.requested_model || "") + " → " + (r.provider ? r.provider + "/" + r.model : "–") },
-    { h: "Flags", f: r => [r.stream && "stream", r.fallback && "fallback", r.cache_hit && "cache", r.schema_state, r.agent_session && "agent"].filter(Boolean).join(" · ") },
-    { h: "Tokens", f: r => r.total_tokens, num: 1 }, { h: "Cost", f: r => inr(r.cost_inr), num: 1 },
-    { h: "Latency", f: r => ms(r.latency_ms), num: 1 }, { h: "Overhead", f: r => ms(r.overhead_ms), num: 1 }],
-    t.data, async (r) => {
-      const d = await api(`/api/traces/${encodeURIComponent(r.id)}`);
-      document.getElementById("detailTitle").textContent = d.id;
-      document.getElementById("detailBody").textContent = JSON.stringify(d, null, 2);
+    { h: "Time", f: row => new Date(row.ts).toLocaleTimeString() }, { h: "Team", f: row => row.team_name },
+    { h: "Status", html: 1, f: row => `<span class="pill ${row.status === 200 && !row.error_code ? "ok" : row.status < 500 && row.error_code !== "midstream_error" ? "warn" : "err"}">${escapeHtml(row.status)}${row.error_code ? " " + escapeHtml(row.error_code) : ""}</span>` },
+    { h: "Route", f: row => (row.requested_model || "") + " → " + (row.provider ? row.provider + "/" + row.model : "–") },
+    { h: "Flags", f: row => [row.stream && "stream", row.fallback && "fallback", row.cache_hit && "cache", row.schema_state, row.agent_session && "agent"].filter(Boolean).join(" · ") },
+    { h: "Tokens", f: row => row.total_tokens, num: 1 }, { h: "Cost", f: row => formatInr(row.cost_inr), num: 1 },
+    { h: "Latency", f: row => formatMs(row.latency_ms), num: 1 }, { h: "Overhead", f: row => formatMs(row.overhead_ms), num: 1 }],
+    traces.data, async (row) => {
+      const traceDetail = await api(`/api/traces/${encodeURIComponent(row.id)}`);
+      document.getElementById("detailTitle").textContent = traceDetail.id;
+      document.getElementById("detailBody").textContent = JSON.stringify(traceDetail, null, 2);
       document.getElementById("detail").showModal();
     });
 }
@@ -142,7 +142,7 @@ async function load() {
 document.getElementById("refresh").onclick = load;
 document.getElementById("window").onchange = load;
 document.getElementById("team").onchange = load;
-load().catch(e => document.getElementById("kpis").innerHTML = kpi("Error", "Could not load metrics", String(e)));
+load().catch(error => document.getElementById("kpis").innerHTML = kpi("Error", "Could not load metrics", String(error)));
 setInterval(() => load().catch(() => {}), 5000);
 </script>
 </body>

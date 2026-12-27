@@ -9,11 +9,11 @@ from app.providers.openai_compat import OpenAICompatProvider
 
 class Registry:
     def __init__(self, providers: list[Provider]):
-        self.providers: dict[str, Provider] = {p.name: p for p in providers}
+        self.providers: dict[str, Provider] = {provider.name: provider for provider in providers}
         self.models: dict[str, ModelInfo] = {}
-        for p in providers:
-            for m in p.models:
-                self.models.setdefault(m, build_model_info(p.name, m))
+        for provider in providers:
+            for model in provider.models:
+                self.models.setdefault(model, build_model_info(provider.name, model))
 
     def names(self) -> list[str]:
         return list(self.providers)
@@ -23,25 +23,25 @@ class Registry:
 
     def routable(self) -> list[ModelInfo]:
         """Models used for policy routing. Mocks only join when no real provider is configured."""
-        real = [m for m in self.models.values() if not m.provider.startswith("mock")]
-        return real or self.all_models()
+        real_models = [model_info for model_info in self.models.values() if not model_info.provider.startswith("mock")]
+        return real_models or self.all_models()
 
 
-def build_registry(s: Settings, client: httpx.AsyncClient) -> Registry:
+def build_registry(settings: Settings, client: httpx.AsyncClient) -> Registry:
     providers: list[Provider] = []
-    if s.groq_api_key:
+    if settings.groq_api_key:
         providers.append(OpenAICompatProvider(
-            "groq", "https://api.groq.com/openai/v1", s.groq_api_key, split_csv(s.groq_models), client))
-    if s.gemini_api_key:
+            "groq", "https://api.groq.com/openai/v1", settings.groq_api_key, split_csv(settings.groq_models), client))
+    if settings.gemini_api_key:
         providers.append(OpenAICompatProvider(
             "gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
-            s.gemini_api_key, split_csv(s.gemini_models), client))
-    if s.openrouter_api_key and s.openrouter_models:
+            settings.gemini_api_key, split_csv(settings.gemini_models), client))
+    if settings.openrouter_api_key and settings.openrouter_models:
         providers.append(OpenAICompatProvider(
-            "openrouter", "https://openrouter.ai/api/v1", s.openrouter_api_key,
-            split_csv(s.openrouter_models), client, {"X-Title": "Tomato AI Gateway"}))
-    if s.mock_enabled:
+            "openrouter", "https://openrouter.ai/api/v1", settings.openrouter_api_key,
+            split_csv(settings.openrouter_models), client, {"X-Title": "Tomato AI Gateway"}))
+    if settings.mock_enabled:
         # Two mock providers so fallback and chaos tests work with zero real keys
-        providers.append(MockProvider("mock", ["mock-fast"], s.mock_latency_ms))
-        providers.append(MockProvider("mock-b", ["mock-smart"], s.mock_latency_ms))
+        providers.append(MockProvider("mock", ["mock-fast"], settings.mock_latency_ms))
+        providers.append(MockProvider("mock-b", ["mock-smart"], settings.mock_latency_ms))
     return Registry(providers)

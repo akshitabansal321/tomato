@@ -16,26 +16,26 @@ from app.db import SessionLocal, engine
 from app.models import Trace
 
 log = logging.getLogger("tomato.trace_worker")
-_COLUMNS = {c.name for c in Trace.__table__.columns}
+_COLUMNS = {column.name for column in Trace.__table__.columns}
 
 
-def _row(rec: dict) -> dict:
-    row = {k: v for k, v in rec.items() if k in _COLUMNS}
+def _row(trace_record: dict) -> dict:
+    row = {field: value for field, value in trace_record.items() if field in _COLUMNS}
     if isinstance(row.get("ts"), str):
         row["ts"] = datetime.fromisoformat(row["ts"])
     return row
 
 
-async def write_batch(recs: list[dict]) -> None:
-    if not recs:
+async def write_batch(trace_records: list[dict]) -> None:
+    if not trace_records:
         return
-    rows = [_row(r) for r in recs]
+    rows = [_row(trace_record) for trace_record in trace_records]
     insert = pg_insert if engine.dialect.name == "postgresql" else sqlite_insert
     # Idempotent on trace id: a redelivered entry is ignored
-    stmt = insert(Trace).values(rows).on_conflict_do_nothing(index_elements=["id"])
-    async with SessionLocal() as s:
-        await s.execute(stmt)
-        await s.commit()
+    statement = insert(Trace).values(rows).on_conflict_do_nothing(index_elements=["id"])
+    async with SessionLocal() as session:
+        await session.execute(statement)
+        await session.commit()
 
 
 class TraceWorker:
@@ -50,8 +50,8 @@ class TraceWorker:
         entries = await self.queue.read(self.batch_size, block_ms)
         if not entries:
             return 0
-        await write_batch([rec for _, rec in entries])
-        await self.queue.ack([eid for eid, _ in entries])  # ack only after the write succeeded
+        await write_batch([trace_record for _, trace_record in entries])
+        await self.queue.ack([entry_id for entry_id, _ in entries])  # ack only after the write succeeded
         self.written += len(entries)
         return len(entries)
 
@@ -64,8 +64,8 @@ class TraceWorker:
                 backoff = 0.5
             except asyncio.CancelledError:
                 raise
-            except Exception as e:  # DB or Redis down: entries stay pending, retry later
-                log.warning("trace worker error, retrying in %.1fs: %s", backoff, e)
+            except Exception as error:  # DB or Redis down: entries stay pending, retry later
+                log.warning("trace worker error, retrying in %.1fs: %s", backoff, error)
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 10)
 
@@ -81,11 +81,11 @@ async def _main() -> None:
     from app.tracing import RedisStreamQueue
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    s = get_settings()
+    settings = get_settings()
     await init_db()
-    r = aioredis.from_url(s.redis_url)  # no short socket timeout: XREADGROUP blocks
+    redis = aioredis.from_url(settings.redis_url)  # no short socket timeout: XREADGROUP blocks
     consumer = f"{socket.gethostname()}-{os.getpid()}"
-    await TraceWorker(RedisStreamQueue(r, consumer=consumer)).run()
+    await TraceWorker(RedisStreamQueue(redis, consumer=consumer)).run()
 
 
 if __name__ == "__main__":
