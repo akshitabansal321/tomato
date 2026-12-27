@@ -4,6 +4,9 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 
 ## Status
 
+**Live deployment:** https://tomato-gateway-d38y.onrender.com
+**Dashboard:** https://tomato-gateway-d38y.onrender.com/dashboard (token required)
+
 | Milestone | Scope | State |
 |---|---|---|
 | 1 | M1 gateway: chat completions, SSE streaming, tool calls, per-team keys, eval test hooks | Done |
