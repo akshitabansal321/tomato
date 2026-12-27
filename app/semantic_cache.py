@@ -1,212 +1,273 @@
-"""Semantic cache: embedding-based lookup with cosine similarity, per-team TTL, per-team namespace.
+"""Semantic cache: embedding lookup with cosine similarity, isolated per team, with a TTL.
 
-Cache key components: team_id, model, system_prompt, prompt_name@version, user messages.
-Only eligible requests are cached: low temperature (<=0.3) and no tool calls.
+A cached answer is served only when ALL of these hold:
+  1. Same team (entries are stored under the team id, so one team never sees another's).
+  2. Same context: model, prompt version, earlier conversation turns, response_format, sampling
+     parameters. Only the last user message is compared by meaning.
+  3. Embedding similarity >= the threshold.
+  4. Same "guard signature": numbers, capitalised names and negations must match exactly.
+     Embeddings rate "refund for ORD-12" and "refund for ORD-13", or "can" and "cannot", as
+     nearly identical, and a wrong answer is worse than a miss.
+Only complete answers (finish_reason "stop", no tool calls) are stored.
 """
 import hashlib
 import json
 import logging
-import math
+import re
 import time
+import uuid
+import zlib
+from dataclasses import dataclass
 
+import numpy as np
 from redis.exceptions import RedisError
 
 log = logging.getLogger("tomato.semantic_cache")
-
-# Redis key layout:
-#   tomato:scache:{team_id}:meta:{entry_id}  -> JSON metadata (response, model, etc.)
-#   tomato:scache:{team_id}:vec:{entry_id}   -> raw float bytes (embedding vector)
-#   tomato:scache:{team_id}:index            -> sorted set: entry_id -> insertion_timestamp
-_KEY_PREFIX = "tomato:scache"
-_INDEX_SUFFIX = "index"
-_META_SUFFIX = "meta"
-_VEC_SUFFIX = "vec"
+KEY_PREFIX = "tomato:scache"
+# Request fields that never change the answer, so they stay out of the context key
+_IGNORED_FOR_CONTEXT = ("messages", "stream", "stream_options", "user")
+_NEGATIONS = {"not", "no", "never", "dont", "don't", "cannot", "can't", "cant", "without", "cancel", "cancelled"}
 
 
-def _redis_meta_key(team_id: str, entry_id: str) -> str:
-    return f"{_KEY_PREFIX}:{team_id}:{_META_SUFFIX}:{entry_id}"
+# ---------- request analysis ----------
 
-
-def _redis_vec_key(team_id: str, entry_id: str) -> str:
-    return f"{_KEY_PREFIX}:{team_id}:{_VEC_SUFFIX}:{entry_id}"
-
-
-def _redis_index_key(team_id: str) -> str:
-    return f"{_KEY_PREFIX}:{team_id}:{_INDEX_SUFFIX}"
-
-
-def _cosine_similarity(vector_a: list[float], vector_b: list[float]) -> float:
-    dot_product = sum(a * b for a, b in zip(vector_a, vector_b))
-    magnitude_a = math.sqrt(sum(a * a for a in vector_a))
-    magnitude_b = math.sqrt(sum(b * b for b in vector_b))
-    if magnitude_a == 0 or magnitude_b == 0:
-        return 0.0
-    return dot_product / (magnitude_a * magnitude_b)
-
-
-def _floats_to_bytes(vector: list[float]) -> bytes:
-    import struct
-    return struct.pack(f"{len(vector)}f", *vector)
-
-
-def _bytes_to_floats(raw_bytes: bytes) -> list[float]:
-    import struct
-    count = len(raw_bytes) // 4
-    return list(struct.unpack(f"{count}f", raw_bytes))
-
-
-def build_cache_lookup_key(
-    team_id: str,
-    model: str,
-    system_prompt: str | None,
-    prompt_name_and_version: str | None,
-) -> str:
-    """Stable string that identifies the 'context' of a request (everything except the user query).
-    Used as a namespace discriminator so embeddings from different contexts are never compared."""
-    parts = [team_id, model or "", system_prompt or "", prompt_name_and_version or ""]
-    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
-
-
-def extract_user_query_text(messages: list[dict]) -> str:
-    """Concatenates all user message content for embedding. Tool messages are excluded."""
-    parts = []
-    for message in messages:
-        if message.get("role") != "user":
-            continue
-        content = message.get("content")
-        if isinstance(content, str):
-            parts.append(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    parts.append(part["text"])
-    return "\n".join(parts)
+def last_user_text(messages: list[dict]) -> str:
+    """Text of the final message if it is a user message, else ''."""
+    if not messages or messages[-1].get("role") != "user":
+        return ""
+    content = messages[-1].get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(part["text"] for part in content
+                         if isinstance(part, dict) and isinstance(part.get("text"), str)).strip()
+    return ""
 
 
 def is_cache_eligible(body: dict) -> bool:
-    """Cache only runs on low-temperature, tool-call-free requests to avoid serving wrong answers."""
-    if body.get("tools"):
+    """Tool use, multiple choices and hot sampling are not repeatable, so they skip the cache."""
+    if body.get("tools") or body.get("tool_choice") or (body.get("n") or 1) > 1:
         return False
     temperature = body.get("temperature")
     if temperature is not None and temperature > 0.3:
         return False
-    return True
+    messages = body.get("messages") or []
+    if any(message.get("role") == "tool" for message in messages):
+        return False
+    return bool(last_user_text(messages))
+
+
+def build_context_key(team_id: str, body: dict, prompt_name_and_version: str | None) -> str:
+    """Everything that makes two requests 'the same question' except the wording of the last message."""
+    material = {
+        "team": team_id,
+        "prompt": prompt_name_and_version,
+        "history": (body.get("messages") or [])[:-1],
+        "settings": {field: value for field, value in sorted(body.items()) if field not in _IGNORED_FOR_CONTEXT},
+    }
+    return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()[:24]
+
+
+def guard_signature(text: str) -> str:
+    words = re.findall(r"[\w'-]+", text)
+    digit_words = {word.lower() for word in words if any(char.isdigit() for char in word)}
+    negations = {word.lower() for word in words if word.lower() in _NEGATIONS}
+    # Title-case words after the first one look like names (Delhi, Mumbai). ALL-CAPS is just emphasis.
+    names = {word.lower() for index, word in enumerate(words)
+             if index > 0 and len(word) > 1 and word[0].isupper() and word[1:].islower()}
+    return "|".join(",".join(sorted(group)) for group in (digit_words, negations, names))
+
+
+# ---------- embedders ----------
+
+def _normalized(vector) -> np.ndarray:
+    array = np.asarray(vector, dtype=np.float32)
+    norm = float(np.linalg.norm(array))
+    return array / norm if norm else array
+
+
+class HashingEmbedder:
+    """Offline fallback: hashes words and word pairs into a fixed-size vector. Catches
+    rewording of the same words, not true paraphrases. Used in tests and without a Gemini key."""
+    name = "local-hashing"
+
+    def __init__(self, dimensions: int = 256):
+        self.dimensions = dimensions
+
+    async def embed(self, text: str) -> np.ndarray | None:
+        words = re.findall(r"\w+", text.lower())
+        features = words + [f"{first} {second}" for first, second in zip(words, words[1:])]
+        vector = np.zeros(self.dimensions, dtype=np.float32)
+        for feature in features:
+            hashed = zlib.crc32(feature.encode())
+            vector[hashed % self.dimensions] += 1.0 if (hashed >> 16) & 1 else -1.0
+        return _normalized(vector) if features else None
+
+
+class OpenAICompatEmbedder:
+    """Calls an OpenAI-style /embeddings endpoint (Gemini's compatibility layer by default).
+    After a failure it stays quiet for `cooldown_s`, so a dead embedding API costs requests
+    nothing instead of a timeout each."""
+
+    def __init__(self, http_client, base_url: str, api_key: str, model: str, dimensions: int,
+                 timeout_s: float = 1.0, cooldown_s: float = 30.0, name: str = "gemini"):
+        self.name = name
+        self.dimensions = dimensions
+        self._client = http_client
+        self._url = base_url.rstrip("/") + "/embeddings"
+        self._headers = {"Authorization": f"Bearer {api_key}"}
+        self._model = model
+        self._timeout_s = timeout_s
+        self._cooldown_s = cooldown_s
+        self._skip_until = 0.0
+
+    async def embed(self, text: str) -> np.ndarray | None:
+        if time.monotonic() < self._skip_until:
+            return None
+        try:
+            response = await self._client.post(
+                self._url, headers=self._headers, timeout=self._timeout_s,
+                json={"model": self._model, "input": text, "dimensions": self.dimensions})
+            response.raise_for_status()
+            return _normalized(response.json()["data"][0]["embedding"])
+        except Exception as error:
+            self._skip_until = time.monotonic() + self._cooldown_s
+            log.warning("embedding call failed, cache bypassed for %ss: %s", self._cooldown_s, error)
+            return None
+
+
+# ---------- storage ----------
+
+class MemoryCacheStore:
+    """In-process storage: single instance, no Redis."""
+
+    def __init__(self):
+        self._indexes: dict[tuple, dict[str, float]] = {}
+        self._vectors: dict[str, bytes] = {}
+        self._entries: dict[tuple, dict] = {}
+
+    async def candidates(self, team_id, context_key, ttl_s, limit, now):
+        index = self._indexes.setdefault((team_id, context_key), {})
+        for entry_id in [entry_id for entry_id, stored_at in index.items() if stored_at < now - ttl_s]:
+            index.pop(entry_id)
+            self._vectors.pop(entry_id, None)
+            self._entries.pop((team_id, entry_id), None)
+        newest_first = sorted(index, key=index.get, reverse=True)[:limit]
+        return [(entry_id, self._vectors[entry_id]) for entry_id in newest_first if entry_id in self._vectors]
+
+    async def get_entry(self, team_id, entry_id):
+        return self._entries.get((team_id, entry_id))
+
+    async def put(self, team_id, context_key, entry_id, vector_bytes, entry, now, ttl_s, max_entries):
+        index = self._indexes.setdefault((team_id, context_key), {})
+        index[entry_id] = now
+        self._vectors[entry_id] = vector_bytes
+        self._entries[(team_id, entry_id)] = entry
+        for oldest_id in sorted(index, key=index.get)[:-max_entries]:
+            index.pop(oldest_id)
+            self._vectors.pop(oldest_id, None)
+            self._entries.pop((team_id, oldest_id), None)
+
+
+class RedisCacheStore:
+    """Per (team, context): a sorted set of entry ids by time, plus one key per vector and per
+    answer. A lookup is three round trips however many entries exist."""
+
+    def __init__(self, redis, prefix: str = KEY_PREFIX):
+        self.redis = redis
+        self.prefix = prefix
+
+    def _index_key(self, team_id, context_key):
+        return f"{self.prefix}:{team_id}:{context_key}:index"
+
+    def _vector_key(self, team_id, entry_id):
+        return f"{self.prefix}:{team_id}:vec:{entry_id}"
+
+    def _entry_key(self, team_id, entry_id):
+        return f"{self.prefix}:{team_id}:entry:{entry_id}"
+
+    async def candidates(self, team_id, context_key, ttl_s, limit, now):
+        index_key = self._index_key(team_id, context_key)
+        await self.redis.zremrangebyscore(index_key, "-inf", now - ttl_s)
+        entry_ids = await self.redis.zrevrange(index_key, 0, limit - 1)
+        if not entry_ids:
+            return []
+        decoded_ids = [entry_id.decode() if isinstance(entry_id, bytes) else entry_id for entry_id in entry_ids]
+        vectors = await self.redis.mget([self._vector_key(team_id, entry_id) for entry_id in decoded_ids])
+        return [(entry_id, vector) for entry_id, vector in zip(decoded_ids, vectors) if vector]
+
+    async def get_entry(self, team_id, entry_id):
+        raw_entry = await self.redis.get(self._entry_key(team_id, entry_id))
+        return json.loads(raw_entry) if raw_entry else None
+
+    async def put(self, team_id, context_key, entry_id, vector_bytes, entry, now, ttl_s, max_entries):
+        index_key = self._index_key(team_id, context_key)
+        pipeline = self.redis.pipeline()
+        pipeline.set(self._vector_key(team_id, entry_id), vector_bytes, ex=int(ttl_s))
+        pipeline.set(self._entry_key(team_id, entry_id), json.dumps(entry), ex=int(ttl_s))
+        pipeline.zadd(index_key, {entry_id: now})
+        pipeline.expire(index_key, int(ttl_s))
+        pipeline.zremrangebyrank(index_key, 0, -(max_entries + 1))  # keep the newest `max_entries`
+        await pipeline.execute()
+
+
+# ---------- the cache ----------
+
+@dataclass
+class CacheHit:
+    completion: dict
+    similarity: float
 
 
 class SemanticCache:
-    def __init__(self, redis, http_client, embedding_model: str, similarity_threshold: float,
-                 ttl_seconds: int, max_entries_per_team: int):
-        self._redis = redis
-        self._http_client = http_client
-        self._embedding_model = embedding_model
-        self._similarity_threshold = similarity_threshold
-        self._ttl_seconds = ttl_seconds
-        self._max_entries_per_team = max_entries_per_team
+    def __init__(self, store, embedder, similarity_threshold: float, ttl_seconds: int,
+                 max_entries_per_context: int, clock=time.time):
+        self.store = store
+        self.embedder = embedder
+        self.similarity_threshold = similarity_threshold
+        self.ttl_seconds = ttl_seconds
+        self.max_entries_per_context = max_entries_per_context
+        self.clock = clock
 
-    async def _get_embedding(self, text: str) -> list[float] | None:
-        """Calls the embedding model. Returns None on any failure so cache misses gracefully."""
+    async def embed(self, text: str) -> np.ndarray | None:
+        return await self.embedder.embed(text)
+
+    async def lookup(self, team_id: str, context_key: str, query_text: str, embedding: np.ndarray) -> CacheHit | None:
         try:
-            response = await self._http_client.post(
-                "https://api.groq.com/openai/v1/embeddings",
-                json={"model": self._embedding_model, "input": text},
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            return response.json()["data"][0]["embedding"]
-        except Exception as error:
-            log.warning("embedding call failed, treating as cache miss: %s", error)
-            return None
-
-    async def lookup(
-        self,
-        team_id: str,
-        context_key: str,
-        query_text: str,
-    ) -> dict | None:
-        """Returns the cached completion dict if a similar enough entry exists, else None."""
-        if not query_text.strip():
-            return None
-        query_embedding = await self._get_embedding(query_text)
-        if query_embedding is None:
-            return None
-
-        try:
-            now = time.time()
-            index_key = _redis_index_key(team_id)
-            # Remove expired entries from the index first
-            await self._redis.zremrangebyscore(index_key, "-inf", now - self._ttl_seconds)
-            entry_ids = await self._redis.zrange(index_key, 0, -1)
+            candidates = await self.store.candidates(
+                team_id, context_key, self.ttl_seconds, self.max_entries_per_context, self.clock())
+            compatible = [(entry_id, vector) for entry_id, vector in candidates if len(vector) == embedding.nbytes]
+            if not compatible:
+                return None
+            matrix = np.stack([np.frombuffer(vector, dtype=np.float32) for _, vector in compatible])
+            similarities = matrix @ embedding
+            query_guard = guard_signature(query_text)
+            for position in np.argsort(-similarities)[:3]:
+                similarity = float(similarities[position])
+                if similarity < self.similarity_threshold:
+                    break
+                entry = await self.store.get_entry(team_id, compatible[position][0])
+                if entry and entry["guard"] == query_guard:
+                    return CacheHit(entry["completion"], similarity)
         except (RedisError, OSError) as error:
-            log.warning("semantic cache redis read failed: %s", error)
-            return None
-
-        best_similarity = -1.0
-        best_entry_id = None
-
-        for raw_entry_id in entry_ids:
-            entry_id = raw_entry_id.decode() if isinstance(raw_entry_id, bytes) else raw_entry_id
-            try:
-                stored_meta_raw, stored_vec_raw = await self._redis.mget(
-                    _redis_meta_key(team_id, entry_id),
-                    _redis_vec_key(team_id, entry_id),
-                )
-            except (RedisError, OSError):
-                continue
-            if stored_meta_raw is None or stored_vec_raw is None:
-                continue
-            try:
-                stored_meta = json.loads(stored_meta_raw)
-            except (ValueError, TypeError):
-                continue
-            # Only compare entries with the same context (model + system prompt + prompt version)
-            if stored_meta.get("context_key") != context_key:
-                continue
-            stored_embedding = _bytes_to_floats(stored_vec_raw)
-            similarity = _cosine_similarity(query_embedding, stored_embedding)
-            if similarity > best_similarity:
-                best_similarity = similarity
-                best_entry_id = entry_id
-
-        if best_entry_id is not None and best_similarity >= self._similarity_threshold:
-            log.debug("semantic cache hit (similarity=%.4f, entry=%s)", best_similarity, best_entry_id)
-            try:
-                hit_meta_raw = await self._redis.get(_redis_meta_key(team_id, best_entry_id))
-                if hit_meta_raw:
-                    return json.loads(hit_meta_raw).get("completion")
-            except (RedisError, OSError) as error:
-                log.warning("semantic cache hit fetch failed: %s", error)
+            log.warning("semantic cache lookup failed, treating as a miss: %s", error)
         return None
 
-    async def store(
-        self,
-        team_id: str,
-        context_key: str,
-        query_text: str,
-        completion: dict,
-    ) -> None:
-        """Embeds the query and stores the completion. Fires-and-forgets on any error."""
-        if not query_text.strip():
-            return
-        query_embedding = await self._get_embedding(query_text)
-        if query_embedding is None:
-            return
-
-        entry_id = hashlib.sha256(
-            f"{context_key}:{query_text}:{time.time()}".encode()
-        ).hexdigest()[:24]
-
-        meta = json.dumps({"context_key": context_key, "completion": completion})
-        vec_bytes = _floats_to_bytes(query_embedding)
-        now = time.time()
-
+    async def store_answer(self, team_id: str, context_key: str, query_text: str,
+                           embedding: np.ndarray, completion: dict) -> None:
+        entry = {"guard": guard_signature(query_text), "completion": completion}
         try:
-            pipeline = self._redis.pipeline()
-            pipeline.set(_redis_meta_key(team_id, entry_id), meta, ex=self._ttl_seconds)
-            pipeline.set(_redis_vec_key(team_id, entry_id), vec_bytes, ex=self._ttl_seconds)
-            pipeline.zadd(_redis_index_key(team_id), {entry_id: now})
-            pipeline.expire(_redis_index_key(team_id), self._ttl_seconds)
-            # Trim to max entries per team (keep newest)
-            pipeline.zremrangebyrank(_redis_index_key(team_id), 0, -(self._max_entries_per_team + 1))
-            await pipeline.execute()
+            await self.store.put(team_id, context_key, uuid.uuid4().hex[:24], embedding.astype(np.float32).tobytes(),
+                                 entry, self.clock(), self.ttl_seconds, self.max_entries_per_context)
         except (RedisError, OSError) as error:
             log.warning("semantic cache store failed: %s", error)
+
+
+def is_storable(completion: dict) -> bool:
+    """Only finished, plain-text answers. A truncated or tool-calling answer must never be replayed."""
+    choices = completion.get("choices") or []
+    if len(choices) != 1:
+        return False
+    message = choices[0].get("message") or {}
+    return (choices[0].get("finish_reason") == "stop" and not message.get("tool_calls")
+            and bool((message.get("content") or "").strip()))

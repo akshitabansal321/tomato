@@ -10,14 +10,16 @@ Usage:
 The script creates a fresh team + API key via the eval hook, then runs three
 example refund conversations to demonstrate the full tool-call loop.
 """
+import copy
 import json
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import httpx
 
-BASE_URL = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000"
+DEFAULT_BASE_URL = "http://localhost:8000"
 
 # ---------------------------------------------------------------------------
 # Mock orders database
@@ -70,6 +72,16 @@ _ORDER_DATABASE: dict[str, dict] = {
     },
 }
 
+_PRISTINE_ORDER_DATABASE = copy.deepcopy(_ORDER_DATABASE)
+_ELIGIBLE_ORDERS: set[str] = set()  # orders that passed check_refund_eligibility in this process
+
+
+def reset_database() -> None:
+    _ORDER_DATABASE.clear()
+    _ORDER_DATABASE.update(copy.deepcopy(_PRISTINE_ORDER_DATABASE))
+    _ELIGIBLE_ORDERS.clear()
+
+
 REFUND_POLICY = {
     "eligible_reasons": [
         "food arrived cold",
@@ -91,6 +103,30 @@ REFUND_POLICY = {
 # ---------------------------------------------------------------------------
 # Tool implementations (run locally, not through the LLM)
 # ---------------------------------------------------------------------------
+
+# Phrases that map a free-text complaint to a policy reason. The model decides what the customer
+# said; the tools decide what the policy allows, so a weak model cannot talk its way into a refund.
+ELIGIBLE_REASON_KEYWORDS = {
+    "food arrived cold": ("cold", "not hot", "lukewarm"),
+    "wrong items delivered": ("wrong", "different item", "instead of", "not what i ordered"),
+    "items missing from order": ("missing", "not included", "left out", "forgot"),
+    "food damaged or spilled": ("damaged", "spilled", "spill", "leak", "crushed", "stale", "rotten"),
+    "delivery more than 45 minutes late": ("late", "delay", "took too long"),
+}
+INELIGIBLE_REASON_KEYWORDS = ("changed my mind", "change of mind", "don't want", "do not want", "no longer want",
+                              "ordered by mistake", "cancel")
+
+
+def classify_reason(complaint_reason: str, delivery_minutes: int) -> str | None:
+    """Returns the matching policy reason, or None if the complaint isn't covered."""
+    text = complaint_reason.lower()
+    matched = [reason for reason, keywords in ELIGIBLE_REASON_KEYWORDS.items()
+               if any(keyword in text for keyword in keywords)]
+    if "delivery more than 45 minutes late" in matched and delivery_minutes <= REFUND_POLICY["late_delivery_threshold_minutes"]:
+        matched.remove("delivery more than 45 minutes late")  # said "late", but the order was on time
+    if matched:
+        return matched[0]
+    return None
 
 def tool_get_order(order_id: str) -> dict:
     order = _ORDER_DATABASE.get(order_id)
@@ -118,15 +154,23 @@ def tool_check_refund_eligibility(order_id: str, complaint_reason: str) -> dict:
 
     delivery_minutes = order.get("delivery_minutes", 0)
     late_delivery = delivery_minutes > REFUND_POLICY["late_delivery_threshold_minutes"]
+    policy_reason = classify_reason(complaint_reason, delivery_minutes)
+    if policy_reason is None:
+        explanation = ("The customer only changed their mind, which the refund policy does not cover."
+                       if any(phrase in complaint_reason.lower() for phrase in INELIGIBLE_REASON_KEYWORDS)
+                       else "The complaint does not match any refund reason in the policy.")
+        return {"eligible": False, "reason": explanation, "delivery_minutes": delivery_minutes,
+                "policy_summary": REFUND_POLICY["eligible_reasons"]}
 
+    _ELIGIBLE_ORDERS.add(order_id)
     return {
         "eligible": True,
         "order_id": order_id,
         "amount_inr": order["total_amount_inr"],
+        "policy_reason": policy_reason,
         "complaint_reason": complaint_reason,
         "delivery_was_late": late_delivery,
         "delivery_minutes": delivery_minutes,
-        "policy_summary": REFUND_POLICY["eligible_reasons"],
     }
 
 
@@ -137,6 +181,10 @@ def tool_process_refund(order_id: str, amount_inr: float, reason: str) -> dict:
 
     if order.get("refund_status") == "approved":
         return {"success": False, "error": "Refund already processed for this order."}
+
+    if order_id not in _ELIGIBLE_ORDERS:
+        return {"success": False,
+                "error": "Refund blocked: check_refund_eligibility has not confirmed this order is eligible."}
 
     if amount_inr <= 0 or amount_inr > order["total_amount_inr"]:
         return {
@@ -265,6 +313,20 @@ def execute_tool_call(tool_call: dict) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
+def post_with_rate_limit_retries(http_client: httpx.Client, headers: dict, request_body: dict,
+                                 max_retries: int = 4) -> httpx.Response:
+    """Waits out 429s using the gateway's Retry-After. Any other error is raised with its message."""
+    for attempt_number in range(max_retries + 1):
+        response = http_client.post("/v1/chat/completions", headers=headers, json=request_body)
+        if response.status_code == 429 and attempt_number < max_retries:
+            time.sleep(min(60.0, float(response.headers.get("retry-after", "5"))))
+            continue
+        if response.status_code != 200:
+            raise RuntimeError(f"gateway returned {response.status_code}: {response.text[:300]}")
+        return response
+    raise RuntimeError("unreachable")
+
+
 def run_refund_conversation(
     http_client: httpx.Client,
     api_key: str,
@@ -283,19 +345,14 @@ def run_refund_conversation(
 
     max_tool_rounds = 6  # prevent infinite loops
     for round_number in range(max_tool_rounds):
-        response = http_client.post(
-            "/v1/chat/completions",
-            headers=headers,
-            json={
-                "model": "auto",
-                "messages": messages,
-                "tools": TOOL_DEFINITIONS,
-                "tool_choice": "auto",
-                "temperature": 0.2,
-                "max_tokens": 1024,
-            },
-        )
-        response.raise_for_status()
+        response = post_with_rate_limit_retries(http_client, headers, {
+            "model": "auto",
+            "messages": messages,
+            "tools": TOOL_DEFINITIONS,
+            "tool_choice": "auto",
+            "temperature": 0.2,
+            "max_tokens": 1024,
+        })
         completion = response.json()
 
         assistant_message = completion["choices"][0]["message"]
@@ -332,9 +389,10 @@ DEMO_CONVERSATIONS = [
 
 
 def main():
-    print(f"Tomato Refund Agent — connecting to {BASE_URL}\n")
+    base_url = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_BASE_URL
+    print(f"Tomato Refund Agent — connecting to {base_url}\n")
 
-    with httpx.Client(base_url=BASE_URL, timeout=60) as http_client:
+    with httpx.Client(base_url=base_url, timeout=120) as http_client:
         # Create a fresh team with a generous RPM for the demo
         api_key = http_client.post("/api/eval/team", json={"rpm": 120}).json()["api_key"]
         print(f"API key: {api_key[:14]}...\n")
@@ -352,8 +410,9 @@ def main():
             print()
 
         print(f"{'=' * 70}")
-        print(f"Done. View traces at {BASE_URL}/dashboard")
+        print(f"Done. View traces at {base_url}/dashboard")
         print(f"Filter by session prefix 'refund-agent:' in GET /api/traces?session=refund-agent:<id>")
 
 
-main()
+if __name__ == "__main__":
+    main()

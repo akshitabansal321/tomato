@@ -56,11 +56,14 @@ class Settings(BaseSettings):
     eval_stale_after_s: float = 300.0     # a running eval with no heartbeat this long is re-claimed
 
     # Semantic cache (M4)
-    semantic_cache_enabled: bool = False
+    semantic_cache_enabled: bool = True
     semantic_cache_similarity_threshold: float = 0.92   # cosine similarity required for a hit
     semantic_cache_ttl_seconds: int = 3600              # entries expire after this many seconds
-    semantic_cache_max_entries_per_team: int = 2000     # oldest entries evicted beyond this
-    semantic_cache_embedding_model: str = "nomic-embed-text-v1_5"  # Groq embedding model
+    semantic_cache_max_entries_per_context: int = 500   # per team and context; oldest evicted beyond this
+    semantic_cache_embedding_model: str = "gemini-embedding-001"  # run scripts.check_embeddings to verify
+    semantic_cache_embedding_dimensions: int = 256
+    semantic_cache_embed_timeout_s: float = 1.0
+    semantic_cache_embedder: str = "auto"               # auto (gemini if a key is set, else local) | gemini | local
 
     # Guardrails (M5)
     pii_redaction: bool = True

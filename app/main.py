@@ -18,13 +18,31 @@ from app.providers.registry import build_registry
 from app.evals import EvalWorker
 from app.prompts import PromptCache
 from app.routers import chat, eval_hooks, observability, prompts
-from app.semantic_cache import SemanticCache
+from app.semantic_cache import (HashingEmbedder, MemoryCacheStore, OpenAICompatEmbedder, RedisCacheStore,
+                                SemanticCache)
 from app.tasks import drain
 from app.trace_worker import TraceWorker
 from app.tracing import MemoryQueue, RedisStreamQueue
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 install_log_redaction()
+
+
+def build_semantic_cache(settings: Settings, client, redis) -> SemanticCache | None:
+    if not settings.semantic_cache_enabled:
+        return None
+    use_gemini = settings.semantic_cache_embedder == "gemini" or (
+        settings.semantic_cache_embedder == "auto" and settings.gemini_api_key)
+    if use_gemini and settings.gemini_api_key:
+        embedder = OpenAICompatEmbedder(
+            client, "https://generativelanguage.googleapis.com/v1beta/openai", settings.gemini_api_key,
+            settings.semantic_cache_embedding_model, settings.semantic_cache_embedding_dimensions,
+            timeout_s=settings.semantic_cache_embed_timeout_s)
+    else:
+        embedder = HashingEmbedder(settings.semantic_cache_embedding_dimensions)
+    store = RedisCacheStore(redis) if redis is not None else MemoryCacheStore()
+    return SemanticCache(store, embedder, settings.semantic_cache_similarity_threshold,
+                         settings.semantic_cache_ttl_seconds, settings.semantic_cache_max_entries_per_context)
 
 
 def build_breaker(settings: Settings, redis) -> CircuitBreaker:
@@ -66,16 +84,7 @@ async def lifespan(app: FastAPI):
                    if app.state.trace_worker and settings.trace_worker_autostart else None)
 
     app.state.prompt_cache = PromptCache(settings.prompt_cache_ttl_s)
-    app.state.semantic_cache = (
-        SemanticCache(
-            redis=redis,
-            http_client=client,
-            embedding_model=settings.semantic_cache_embedding_model,
-            similarity_threshold=settings.semantic_cache_similarity_threshold,
-            ttl_seconds=settings.semantic_cache_ttl_seconds,
-            max_entries_per_team=settings.semantic_cache_max_entries_per_team,
-        ) if settings.semantic_cache_enabled and redis is not None else None
-    )
+    app.state.semantic_cache = build_semantic_cache(settings, client, redis)
     app.state.eval_worker = EvalWorker(app, settings) if settings.eval_worker_inprocess else None
     eval_task = (asyncio.create_task(app.state.eval_worker.run())
                  if app.state.eval_worker and settings.eval_worker_autostart else None)

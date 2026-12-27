@@ -12,7 +12,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 4 | M5 guardrails: PII redaction, blocked topics, JSON-schema validation with repair | Done |
 | 5 | M7 async trace pipeline, metrics API, dashboard | Done |
 | 6 | M6 prompt registry, eval datasets, background eval runner, promotion | Done |
-| 7 | M4 semantic cache | Next |
+| 7 | M4 semantic cache, M8 refund agent | Done |
+| 8 | Deployment, load test (G2), admin UI (G1), bonus | Next |
 
 ## Run locally (no Docker needed)
 
@@ -29,6 +30,7 @@ Breaker state: `curl localhost:8000/healthz`
 Dashboard: http://localhost:8000/dashboard (demo traffic: `.venv/bin/python -m scripts.traffic`)
 Prompt and eval demo: `.venv/bin/python -m scripts.eval_demo`
 Refund agent demo: `.venv/bin/python -m scripts.refund_agent`
+Embedding check (model name, sample similarities): `.venv/bin/python -m scripts.check_embeddings`
 Separate eval worker (optional): `EVAL_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.evals`
 Separate trace worker (optional): `TRACE_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.trace_worker`
 Run tests: `.venv/bin/pytest -q`
@@ -279,3 +281,49 @@ curl -XPOST localhost:8000/api/prompts/refund-triage/promote -H "Authorization: 
 | `regex` | Output matches the pattern |
 | `json_fields` | Output parsed as JSON. Partial credit per expected field. |
 | `auto` | `json_fields` when the expected value is an object, otherwise `contains` |
+
+## Semantic cache (M4)
+
+Code: `app/semantic_cache.py`, hooked into `app/routers/chat.py`.
+
+**When a cached answer is served.** All four must hold:
+1. **Same team.** Entries live under the team id, so a team never sees another team's answers.
+2. **Same context.** The context key hashes the team, prompt name and version, every earlier turn of the conversation, `response_format`, the model and the sampling settings. Only the last user message is matched by meaning. A promoted prompt version, a different JSON schema, or a different earlier turn all miss.
+3. **Similar enough.** Cosine similarity of the embeddings is at least `SEMANTIC_CACHE_SIMILARITY_THRESHOLD` (0.92).
+4. **Same guard signature.** Numbers, Title-case names and negations must match exactly. Embeddings treat near-identical sentences as identical. With the real Gemini model, `Where is my order ORD-1001?` and `...ORD-1002?` score **0.931**, above the threshold, and `Can I cancel` vs `I cannot cancel` scores 0.83. The guard turns those into misses, because a wrong answer is worse than a miss.
+
+**What is cached.** Only finished, plain-text answers (`finish_reason: stop`, no tool calls, one choice). Truncated answers are never stored. Requests with `tools`, `n > 1`, `temperature > 0.3` or a `tool` message skip the cache. So do requests with `X-Tomato-Chaos` (so fallback is really exercised) or `X-Tomato-Cache: off`. Streaming requests can be served from the cache (replayed as SSE) but only non-streaming answers are stored.
+
+**Limits still apply.** The lookup runs after the rate limit and budget check, so cached answers count toward RPM and are blocked once a budget is used up. A hit costs ₹0 and adds no tokens, so it doesn't consume budget either.
+
+**Hit response.** Headers `x-tomato-cache: hit`, `x-tomato-cache-similarity`, `x-tomato-cost-inr: 0`. The trace has `cache_hit: true` and `provider: cache`. Misses carry `x-tomato-cache: miss`. The dashboard shows the hit rate, and `GET /api/metrics` returns `cache_hit_rate`.
+
+**Embeddings.** With `GEMINI_API_KEY` set, the gateway calls Gemini's OpenAI-compatible `/embeddings` (`gemini-embedding-001`, 256 dimensions, 1 s timeout). Run `python -m scripts.check_embeddings` to confirm the model and see sample scores. Without a key it uses a local hashing embedder: no network, catches rewording of the same words but not true paraphrases. If the embedding API fails, the cache pauses for 30 s and requests go straight to the provider. A broken embedder never fails a request.
+
+**Storage.** Redis, per team and context: a sorted set of entry ids by time, plus one key per vector and per answer, all with the TTL. A lookup takes three round trips however many entries exist, and the similarity is computed in one numpy matrix product. Without Redis it falls back to an in-process store. The newest `SEMANTIC_CACHE_MAX_ENTRIES_PER_CONTEXT` (500) entries are kept.
+
+**Cost of the cache.** The embedding call adds about 0.4–0.6 s to every eligible request, hit or miss, with the Gemini API. It pays off when answers are slow or expensive. For latency tests send `X-Tomato-Cache: off`, or set `SEMANTIC_CACHE_ENABLED=false`.
+
+| Setting | Default |
+|---|---|
+| `SEMANTIC_CACHE_ENABLED` | `true` |
+| `SEMANTIC_CACHE_SIMILARITY_THRESHOLD` | `0.92` |
+| `SEMANTIC_CACHE_TTL_SECONDS` | `3600` |
+| `SEMANTIC_CACHE_MAX_ENTRIES_PER_CONTEXT` | `500` |
+| `SEMANTIC_CACHE_EMBEDDER` | `auto` (`gemini`, `local`) |
+| `SEMANTIC_CACHE_EMBEDDING_MODEL` | `gemini-embedding-001` |
+
+## Reference app: refund agent (M8)
+
+Code: `scripts/refund_agent.py`. Run it with `.venv/bin/python -m scripts.refund_agent [base_url]`.
+
+The agent is a loop around `POST /v1/chat/completions` and calls no LLM provider directly. It creates its own team, then handles three demo conversations. Every LLM call carries `X-Tomato-Session: refund-agent:<id>`, so its traces are grouped by conversation: `GET /api/traces?session=refund-agent:<id>`, or the "agent" flag on the dashboard.
+
+**Tools** run locally on an in-memory mock orders database: `get_order`, `check_refund_eligibility`, `process_refund`. The gateway handles only the model calls.
+
+**Policy is enforced in the tools, not just in the prompt.**
+- `check_refund_eligibility` maps the complaint to a policy reason (cold, wrong, missing, damaged, late). It rejects "changed my mind" and similar, orders older than 24 hours, orders already refunded, and "late" complaints on orders delivered within 45 minutes.
+- `process_refund` refuses any order that has not passed the eligibility check, and rejects refund amounts above the order total or at or below zero.
+- A model that ignores the eligibility result and calls `process_refund` anyway is blocked. Tests cover this.
+
+**Reliability.** A 429 from the gateway is waited out using `Retry-After`. Any other gateway error stops the conversation with a clear message. A conversation is capped at 6 tool rounds.

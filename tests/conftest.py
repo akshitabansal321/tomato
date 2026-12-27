@@ -13,6 +13,7 @@ os.environ.update({
     "STATE_BACKEND": "memory",
     "TRACE_WORKER_AUTOSTART": "false",
     "EVAL_WORKER_AUTOSTART": "false",
+    "SEMANTIC_CACHE_ENABLED": "false",  # tests send identical prompts; test_semantic_cache turns it on
     "BACKOFF_BASE_MS": "1",
     "BACKOFF_CAP_MS": "5",
 })
