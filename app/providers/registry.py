@@ -47,6 +47,8 @@ def build_registry(settings: Settings, client: httpx.AsyncClient) -> Registry:
             split_csv(settings.openrouter_models), client, {"X-Title": "Tomato AI Gateway"}))
     if settings.mock_enabled:
         # Two mock providers so fallback and chaos tests work with zero real keys
-        providers.append(MockProvider("mock", ["mock-fast"], settings.mock_latency_ms))
-        providers.append(MockProvider("mock-b", ["mock-smart"], settings.mock_latency_ms))
+        providers.append(MockProvider("mock", ["mock-fast"], settings.mock_latency_ms,
+                                      settings.mock_chunk_delay_ms))
+        providers.append(MockProvider("mock-b", ["mock-smart"], settings.mock_latency_ms,
+                                      settings.mock_chunk_delay_ms))
     return Registry(providers)

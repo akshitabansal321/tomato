@@ -33,10 +33,11 @@ def _sample_args(schema: dict) -> dict:
 
 
 class MockProvider(Provider):
-    def __init__(self, name: str, models: list[str], latency_ms: int = 0):
+    def __init__(self, name: str, models: list[str], latency_ms: int = 0, chunk_delay_ms: int = 0):
         self.name = name
         self.models = models
         self._latency = latency_ms / 1000
+        self._chunk_delay = chunk_delay_ms / 1000
 
     def _decide(self, body: dict) -> tuple[str | None, list[dict] | None]:
         messages = body.get("messages", [])
@@ -100,6 +101,6 @@ class MockProvider(Provider):
         else:
             for word in message["content"].split(" "):
                 yield chunk({"content": word + " "})
-                await asyncio.sleep(0)
+                await asyncio.sleep(self._chunk_delay)
         yield chunk({}, full_response["choices"][0]["finish_reason"])
         yield {**base_chunk, "choices": [], "usage": full_response["usage"]}

@@ -217,3 +217,24 @@ async def test_redis_stream_pipeline(client):
     finally:
         await redis_client.delete(stream)
         await redis_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_loop_lag_monitor_sees_a_blocked_event_loop():
+    from app.loopmonitor import LoopLagMonitor
+    monitor = LoopLagMonitor(interval_s=0.01)
+    task = asyncio.create_task(monitor.run())
+    await asyncio.sleep(0.05)
+    time.sleep(0.2)  # blocks the loop on purpose, like heavy synchronous work would
+    await asyncio.sleep(0.05)
+    task.cancel()
+    snapshot = monitor.snapshot()
+    assert snapshot["max_ms"] >= 150 and snapshot["p50_ms"] < 50 and snapshot["samples"] >= 3
+    assert LoopLagMonitor().snapshot()["max_ms"] is None
+
+
+@pytest.mark.asyncio
+async def test_metrics_report_loop_lag(client):
+    await asyncio.sleep(0.12)
+    metrics = (await client.get("/api/metrics")).json()
+    assert metrics["pipeline"]["event_loop_lag"]["samples"] >= 1

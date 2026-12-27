@@ -10,10 +10,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.breaker import CircuitBreaker, FailoverStore, MemoryStore, RedisStore
+from app.auth import warm_auth_cache
 from app.config import Settings, get_settings
 from app.db import init_db
 from app.guardrails import install_log_redaction
 from app.limits import Limits, MemoryLimits, RedisLimits
+from app.loopmonitor import LoopLagMonitor
 from app.providers.registry import build_registry
 from app.evals import EvalWorker
 from app.prompts import PromptCache
@@ -26,6 +28,18 @@ from app.tracing import MemoryQueue, RedisStreamQueue
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 install_log_redaction()
+
+
+async def warm_hot_path(redis) -> None:
+    """Pays first-request costs at startup: known API keys into the cache, Redis connections opened.
+    Without this, the first burst of traffic after a deploy opens dozens of connections at once."""
+    loaded = await warm_auth_cache()
+    if redis is not None:
+        try:
+            await asyncio.gather(*(redis.ping() for _ in range(32)))
+        except Exception as error:  # Redis down at boot: the gateway still starts and degrades
+            logging.getLogger("tomato.startup").warning("redis warmup skipped: %s", error)
+    logging.getLogger("tomato.startup").info("warmed %d api keys", loaded)
 
 
 def build_semantic_cache(settings: Settings, client, redis) -> SemanticCache | None:
@@ -83,12 +97,16 @@ async def lifespan(app: FastAPI):
     worker_task = (asyncio.create_task(app.state.trace_worker.run())
                    if app.state.trace_worker and settings.trace_worker_autostart else None)
 
+    await warm_hot_path(redis)
+    app.state.loop_monitor = LoopLagMonitor()
+    loop_monitor_task = asyncio.create_task(app.state.loop_monitor.run())
     app.state.prompt_cache = PromptCache(settings.prompt_cache_ttl_s)
     app.state.semantic_cache = build_semantic_cache(settings, client, redis)
     app.state.eval_worker = EvalWorker(app, settings) if settings.eval_worker_inprocess else None
     eval_task = (asyncio.create_task(app.state.eval_worker.run())
                  if app.state.eval_worker and settings.eval_worker_autostart else None)
     yield
+    loop_monitor_task.cancel()
     if eval_task:
         app.state.eval_worker.stop()
         eval_task.cancel()

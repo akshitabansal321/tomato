@@ -17,6 +17,7 @@ class Settings(BaseSettings):
 
     mock_enabled: bool = True
     mock_latency_ms: int = 0
+    mock_chunk_delay_ms: int = 0         # pause between streamed chunks, to keep streams open like a real model
 
     database_url: str = "sqlite+aiosqlite:///./tomato.db"
     database_null_pool: bool = False      # tests only: pytest makes a new event loop per test, pooled connections can't follow

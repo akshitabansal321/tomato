@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import secrets
 import time
@@ -38,10 +39,33 @@ def hash_key(plaintext_key: str) -> str:
 
 # In-process cache keeps the DB off the hot path. Short TTL bounds staleness.
 _cache: dict[str, tuple[float, Principal | None]] = {}
+_MAX_CACHED_KEYS = 10_000  # unknown keys are cached too, so random keys can't grow this without bound
+# Lookups in progress, so a burst of requests with the same new key makes one database query, not one each
+_lookups_in_flight: dict[str, asyncio.Task] = {}
 
 
 def invalidate_auth_cache() -> None:
     _cache.clear()
+
+
+async def _lookup_once(key_hash: str) -> Principal | None:
+    task = _lookups_in_flight.get(key_hash)
+    if task is None:
+        task = asyncio.ensure_future(_lookup(key_hash))
+        _lookups_in_flight[key_hash] = task
+        task.add_done_callback(lambda _finished: _lookups_in_flight.pop(key_hash, None))
+    return await asyncio.shield(task)  # shield: one caller giving up must not cancel the others' lookup
+
+
+async def warm_auth_cache(limit: int = 1000) -> int:
+    """Loads active keys into the cache at startup, so the first requests after a restart skip the database."""
+    async with SessionLocal() as session:
+        rows = (await session.scalars(
+            select(ApiKey).options(selectinload(ApiKey.team)).where(ApiKey.active.is_(True)).limit(limit))).all()
+    expires_at = time.monotonic() + get_settings().auth_cache_ttl_s
+    for row in rows:
+        _cache[row.key_hash] = (expires_at, _principal_from_row(row))
+    return len(rows)
 
 
 async def _lookup(key_hash: str) -> Principal | None:
@@ -51,6 +75,10 @@ async def _lookup(key_hash: str) -> Principal | None:
         )
     if row is None or not row.active:
         return None
+    return _principal_from_row(row)
+
+
+def _principal_from_row(row: ApiKey) -> Principal:
     team = row.team
     return Principal(
         key_id=row.id,
@@ -107,7 +135,9 @@ async def require_principal(authorization: str | None = Header(default=None)) ->
     if cached_entry and cached_entry[0] > now:
         principal = cached_entry[1]
     else:
-        principal = await _lookup(key_hash)
+        principal = await _lookup_once(key_hash)
+        if len(_cache) >= _MAX_CACHED_KEYS:
+            _cache.clear()
         _cache[key_hash] = (now + get_settings().auth_cache_ttl_s, principal)
 
     if principal is None:

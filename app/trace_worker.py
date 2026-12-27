@@ -29,17 +29,23 @@ def _row(trace_record: dict) -> dict:
 async def write_batch(trace_records: list[dict]) -> None:
     if not trace_records:
         return
-    rows = [_row(trace_record) for trace_record in trace_records]
+    # Rows with the same columns go in one executemany. That compiles the statement once; a single
+    # INSERT ... VALUES with 200 rows cost about 90 ms of event-loop time, executemany about 9 ms.
+    rows_by_columns: dict[tuple, list[dict]] = {}
+    for trace_record in trace_records:
+        row = _row(trace_record)
+        rows_by_columns.setdefault(tuple(sorted(row)), []).append(row)
     insert = pg_insert if engine.dialect.name == "postgresql" else sqlite_insert
     # Idempotent on trace id: a redelivered entry is ignored
-    statement = insert(Trace).values(rows).on_conflict_do_nothing(index_elements=["id"])
+    statement = insert(Trace).on_conflict_do_nothing(index_elements=["id"])
     async with SessionLocal() as session:
-        await session.execute(statement)
+        for rows in rows_by_columns.values():
+            await session.execute(statement, rows)
         await session.commit()
 
 
 class TraceWorker:
-    def __init__(self, queue, batch_size: int = 200, block_ms: int = 1000):
+    def __init__(self, queue, batch_size: int = 100, block_ms: int = 1000):
         self.queue = queue
         self.batch_size = batch_size
         self.block_ms = block_ms

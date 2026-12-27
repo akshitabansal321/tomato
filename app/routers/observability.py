@@ -136,6 +136,7 @@ async def metrics(request: Request, window: str = "1h", team: str | None = None)
         "queue_lag": await trace_queue.lag() if hasattr(trace_queue, "lag") else len(getattr(trace_queue, "items", ())),
         "dropped": getattr(trace_queue, "dropped", 0),
         "written_by_inprocess_worker": app_state.trace_worker.written if app_state.trace_worker else None,
+        "event_loop_lag": app_state.loop_monitor.snapshot(),  # how late the loop wakes up: blocked loop = slow requests
     }
     return response
 
