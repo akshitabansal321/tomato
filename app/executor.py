@@ -112,6 +112,9 @@ def _give_up(attempts: list[Attempt], last: ProviderError | None):
                         for a in attempts) or "no candidates"
     real = [a for a in attempts if a.note != "chaos"]
     if real and all(a.status == 429 for a in real):
-        raise openai_error(429, f"All providers are rate limited. Tried: {summary}",
+        exc = openai_error(429, f"All providers are rate limited. Tried: {summary}",
                            "upstream_rate_limited", "rate_limit_error", headers={"Retry-After": "5"})
-    raise openai_error(503, f"All providers failed. Tried: {summary}", "all_providers_failed")
+    else:
+        exc = openai_error(503, f"All providers failed. Tried: {summary}", "all_providers_failed")
+    exc.attempts = attempts  # recorded in the trace
+    raise exc

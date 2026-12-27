@@ -6,7 +6,7 @@ import time
 import uuid
 from collections import Counter
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.auth import Principal, require_principal
@@ -18,6 +18,7 @@ from app.limits import INR_EXCEEDED, RPM_EXCEEDED, Decision
 from app.providers.base import Provider, ProviderError
 from app.routing import candidates, parse_chaos
 from app.tasks import spawn
+from app.tracing import TraceCtx
 from app.usage import Usage, estimate_prompt_tokens, from_provider, requested_completion_tokens
 
 router = APIRouter()
@@ -99,7 +100,34 @@ async def chat_completions(
     request: Request,
     principal: Principal = Depends(require_principal),
     x_tomato_chaos: str | None = Header(default=None),
+    x_tomato_session: str | None = Header(default=None),
 ):
+    """Thin wrapper: every outcome, including errors, produces exactly one trace."""
+    started = time.perf_counter()
+    request_id = "req_" + uuid.uuid4().hex[:16]
+    tr = TraceCtx(request.app.state.trace_queue, request_id, principal, started)
+    if x_tomato_session:
+        tr.set(agent_session=x_tomato_session[:80])
+    try:
+        resp = await _handle(request, principal, x_tomato_chaos, request_id, tr)
+    except HTTPException as e:
+        detail = e.detail if isinstance(e.detail, dict) else {}
+        tr.set(status=e.status_code, error_code=(detail.get("error") or {}).get("code"))
+        if getattr(e, "attempts", None):
+            tr.set(attempts=[a.as_dict() for a in e.attempts])
+        tr.emit()
+        raise
+    except Exception:
+        tr.set(status=500, error_code="internal_error")
+        tr.emit()
+        raise
+    if not tr.deferred:
+        tr.emit()
+    return resp
+
+
+async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | None,
+                  request_id: str, tr: TraceCtx):
     try:
         body = await request.json()
     except ValueError:
@@ -107,10 +135,11 @@ async def chat_completions(
     if not isinstance(body, dict):
         raise openai_error(400, "Request body must be a JSON object.", "invalid_json")
     _validate(body)
+    tr.set(requested_model=str(body.get("model"))[:120] if body.get("model") else None,
+           stream=bool(body.get("stream")))
 
     st = request.app.state
     s = st.settings
-    request_id = "req_" + uuid.uuid4().hex[:16]
     base_headers = {"x-request-id": request_id}
 
     # Guardrail 1: blocked topics. Checked on the original text, before anything is spent.
@@ -123,6 +152,8 @@ async def chat_completions(
     pii: Counter = Counter()
     if s.pii_redaction:
         body, pii = redact_body(body)
+    tr.set(pii=dict(pii))
+    tr.preview_request(body)
     if pii:
         base_headers["x-tomato-pii-redacted"] = ",".join(f"{k}:{v}" for k, v in sorted(pii.items()))
 
@@ -174,6 +205,9 @@ async def chat_completions(
         request.state.route = {"request_id": request_id, "provider": target.provider, "model": target.model,
                                "attempts": [a.as_dict() for a in attempts],
                                "fallback": target.model != cands[0].model or len(attempts) > 1}
+        tr.set(provider=target.provider, model=target.model, attempts=request.state.route["attempts"],
+               fallback=request.state.route["fallback"],
+               upstream_ms=round(sum(a.ms for a in attempts), 2))
         return {**rl_headers, "x-tomato-provider": target.provider,
                 "x-tomato-model": target.model, "x-tomato-attempts": str(len(attempts)),
                 "x-tomato-fallback": str(request.state.route["fallback"]).lower()}
@@ -208,6 +242,7 @@ async def chat_completions(
                 schema_state = "repaired"
             if errors:
                 settle(cost, tokens)
+                tr.set(cost_inr=cost, total_tokens=tokens, schema_state="failed")
                 raise openai_error(502, "Model output did not match the JSON schema after one repair "
                                         "attempt: " + "; ".join(errors), "schema_validation_failed",
                                    headers=route_headers())
@@ -216,6 +251,10 @@ async def chat_completions(
                                "total_tokens": usage.total}
 
         settle(cost, tokens)
+        tr.set(prompt_tokens=usage.prompt_tokens, completion_tokens=usage.completion_tokens,
+               total_tokens=usage.total, cost_inr=cost, usage_source=usage.source, schema_state=schema_state)
+        msg = _message(result)
+        tr.preview_response(msg.get("content") or (json.dumps(msg["tool_calls"]) if msg.get("tool_calls") else None))
         headers = route_headers()
         headers["x-tomato-cost-inr"] = f"{cost:.10f}"
         headers["x-tomato-usage-source"] = usage.source
@@ -228,10 +267,14 @@ async def chat_completions(
 
     headers = route_headers()
     first, agen = result
+    tr.deferred = True
+    ttft = (time.perf_counter() - tr.started) * 1000
+    tr.set(ttft_ms=round(ttft, 2), overhead_ms=round(max(0.0, ttft - tr.rec.upstream_ms), 2))
 
     async def relay():
         usage = None
         streamed_chars = 0
+        preview: list[str] = []
         try:
             chunk = first
             while True:
@@ -240,6 +283,8 @@ async def chat_completions(
                 for ch in chunk.get("choices") or ():
                     d = ch.get("delta") or {}
                     streamed_chars += len(d.get("content") or "")
+                    if d.get("content") and streamed_chars <= 2000:
+                        preview.append(d["content"])
                     for tc in d.get("tool_calls") or ():
                         streamed_chars += len((tc.get("function") or {}).get("arguments") or "")
                 is_usage_only = not chunk.get("choices") and chunk.get("usage")
@@ -254,11 +299,16 @@ async def chat_completions(
             msg = e.message if isinstance(e, ProviderError) else f"{type(e).__name__}: {e}"
             log.warning("%s mid-stream failure on %s: %s", request_id, target.provider, msg)
             spawn(st.breaker.on_failure(target.provider, breaker_state))
+            tr.set(error_code="midstream_error")
             yield _sse({"error": {"message": msg, "type": "api_error", "code": "upstream_error"}})
         finally:
             # Also runs when the client disconnects. Charge what was generated so far.
             u = from_provider(usage) or Usage(prompt_est, _chars_to_tokens(streamed_chars), "estimated")
             settle(cost_of(target, u), u.total)
+            tr.set(prompt_tokens=u.prompt_tokens, completion_tokens=u.completion_tokens,
+                   total_tokens=u.total, cost_inr=cost_of(target, u), usage_source=u.source)
+            tr.preview_response("".join(preview))
+            tr.emit()
             await agen.aclose()
         yield _sse("[DONE]")
 

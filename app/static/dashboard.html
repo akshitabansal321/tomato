@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato AI Gateway · Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e6e8ee; --muted:#8b93a7; --red:#e5484d; --green:#30a46c; --amber:#f5a524; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:14px 24px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:17px; margin:0; } header h1 span { color:var(--red); }
+  header .spacer { flex:1; } select, button { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; }
+  main { padding:20px 24px; display:grid; gap:16px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .kpi .label { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .kpi .value { font-size:24px; font-weight:600; margin-top:4px; }
+  .kpi .sub { color:var(--muted); font-size:12px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns:1fr; } }
+  h2 { font-size:14px; margin:0 0 10px; color:var(--muted); font-weight:600; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; } td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  tr.click { cursor:pointer; } tr.click:hover { background:#1f232c; }
+  .pill { padding:1px 7px; border-radius:10px; font-size:12px; }
+  .ok { background:#30a46c22; color:var(--green); } .err { background:#e5484d22; color:var(--red); } .warn { background:#f5a52422; color:var(--amber); }
+  pre { background:#0b0d11; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; max-height:60vh; font-size:12px; }
+  dialog { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:10px; width:min(900px, 92vw); }
+  .muted { color:var(--muted); } canvas { max-height:240px; }
+</style>
+</head>
+<body>
+<header>
+  <h1><span>●</span> Tomato AI Gateway</h1>
+  <span class="muted" id="since"></span>
+  <div class="spacer"></div>
+  <label class="muted">Window
+    <select id="window"><option>15m</option><option selected>1h</option><option>24h</option><option>7d</option></select>
+  </label>
+  <label class="muted">Team <select id="team"><option value="">All teams</option></select></label>
+  <button id="refresh">Refresh</button>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+  <section class="grid2">
+    <div class="card"><h2>Latency (successful requests)</h2><canvas id="latChart"></canvas></div>
+    <div class="card"><h2>Requests and errors</h2><canvas id="reqChart"></canvas></div>
+  </section>
+  <section class="grid2">
+    <div class="card"><h2>Spend by team</h2><table id="teams"></table></div>
+    <div class="card"><h2>Providers</h2><table id="providers"></table></div>
+  </section>
+  <section class="card"><h2>Recent traces <span class="muted">(click a row for details)</span></h2><table id="traces"></table></section>
+</main>
+<dialog id="detail"><div style="display:flex;justify-content:space-between;align-items:center">
+  <h2 id="detailTitle" style="margin:0"></h2><button onclick="document.getElementById('detail').close()">Close</button></div>
+  <pre id="detailBody"></pre></dialog>
+<script>
+const token = new URLSearchParams(location.search).get("token");
+const api = (path) => fetch(path + (token ? (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token) : ""))
+  .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const inr = (x) => x == null ? "–" : (x >= 1 ? "₹" + x.toFixed(2) : "₹" + Number(x).toPrecision(3));
+const ms = (x) => x == null ? "–" : x.toFixed(x < 10 ? 1 : 0) + " ms";
+const pctf = (x) => (x * 100).toFixed(1) + "%";
+let latChart, reqChart;
+
+function kpi(label, value, sub = "") {
+  return `<div class="card kpi"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div><div class="sub">${esc(sub)}</div></div>`;
+}
+
+function table(el, cols, rows, onClick) {
+  el.innerHTML = "<tr>" + cols.map(c => `<th class="${c.num ? "num" : ""}">${esc(c.h)}</th>`).join("") + "</tr>" +
+    (rows.length ? rows.map((r, i) => `<tr class="${onClick ? "click" : ""}" data-i="${i}">` +
+      cols.map(c => `<td class="${c.num ? "num" : ""}">${c.html ? c.f(r) : esc(c.f(r))}</td>`).join("") + "</tr>").join("")
+      : `<tr><td class="muted" colspan="${cols.length}">No data in this window</td></tr>`);
+  if (onClick) el.querySelectorAll("tr.click").forEach(tr => tr.onclick = () => onClick(rows[tr.dataset.i]));
+}
+
+function line(canvas, chart, labels, sets) {
+  if (chart) { chart.data.labels = labels; chart.data.datasets.forEach((d, i) => d.data = sets[i].data); chart.update("none"); return chart; }
+  return new Chart(canvas, { type: "line", data: { labels, datasets: sets.map(s => ({ ...s, tension: .25, pointRadius: 0, borderWidth: 2, spanGaps: true })) },
+    options: { animation: false, maintainAspectRatio: false, plugins: { legend: { labels: { color: "#8b93a7" } } },
+      scales: { x: { ticks: { color: "#8b93a7", maxTicksLimit: 8 }, grid: { color: "#2a2f3a" } }, y: { beginAtZero: true, ticks: { color: "#8b93a7" }, grid: { color: "#2a2f3a" } } } } });
+}
+
+async function load() {
+  const w = document.getElementById("window").value, team = document.getElementById("team").value;
+  const q = `window=${w}` + (team ? `&team=${encodeURIComponent(team)}` : "");
+  const [m, t] = await Promise.all([api(`/api/metrics?${q}`), api(`/api/traces?limit=50` + (team ? `&team=${encodeURIComponent(team)}` : ""))]);
+  document.getElementById("since").textContent = "since " + new Date(m.since).toLocaleString();
+
+  document.getElementById("kpis").innerHTML =
+    kpi("Requests", m.requests, `${m.tokens.toLocaleString()} tokens`) +
+    kpi("p50 latency", ms(m.latency.p50_ms), `TTFT p50 ${ms(m.ttft.p50_ms)}`) +
+    kpi("p95 latency", ms(m.latency.p95_ms), `TTFT p95 ${ms(m.ttft.p95_ms)}`) +
+    kpi("Gateway overhead p95", ms(m.gateway_overhead.p95_ms), "provider time excluded") +
+    kpi("Error rate", pctf(m.error_rate), `4xx rejected ${pctf(m.rejected_rate)}`) +
+    kpi("Spend", inr(m.spend_inr), "at list price") +
+    kpi("Fallback rate", pctf(m.fallback_rate), `cache hits ${pctf(m.cache_hit_rate)}`) +
+    kpi("Trace queue lag", m.pipeline.queue_lag ?? "–", `dropped ${m.pipeline.dropped}`);
+
+  const labels = m.series.map(s => new Date(s.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  latChart = line(document.getElementById("latChart"), latChart, labels, [
+    { label: "p50 ms", data: m.series.map(s => s.p50_ms), borderColor: "#30a46c" },
+    { label: "p95 ms", data: m.series.map(s => s.p95_ms), borderColor: "#f5a524" }]);
+  reqChart = line(document.getElementById("reqChart"), reqChart, labels, [
+    { label: "requests", data: m.series.map(s => s.requests), borderColor: "#7c8cff" },
+    { label: "errors", data: m.series.map(s => s.errors), borderColor: "#e5484d" }]);
+
+  table(document.getElementById("teams"), [
+    { h: "Team", f: r => r.team }, { h: "Requests", f: r => r.requests, num: 1 }, { h: "Tokens", f: r => r.tokens.toLocaleString(), num: 1 },
+    { h: "Spend", f: r => inr(r.spend_inr), num: 1 }, { h: "p95", f: r => ms(r.p95_ms), num: 1 }, { h: "Errors", f: r => pctf(r.error_rate), num: 1 }], m.by_team);
+  table(document.getElementById("providers"), [
+    { h: "Provider", f: r => r.provider }, { h: "Served", f: r => r.served, num: 1 }, { h: "Attempts", f: r => r.attempts, num: 1 },
+    { h: "Attempt failures", f: r => pctf(r.attempt_failure_rate), num: 1 }, { h: "p50", f: r => ms(r.p50_ms), num: 1 },
+    { h: "p95", f: r => ms(r.p95_ms), num: 1 }, { h: "Spend", f: r => inr(r.spend_inr), num: 1 }], m.by_provider);
+
+  const sel = document.getElementById("team"), current = sel.value;
+  const names = new Set([...sel.options].map(o => o.value));
+  m.by_team.forEach(r => { if (!names.has(r.team)) sel.add(new Option(r.team, r.team)); });
+  sel.value = current;
+
+  table(document.getElementById("traces"), [
+    { h: "Time", f: r => new Date(r.ts).toLocaleTimeString() }, { h: "Team", f: r => r.team_name },
+    { h: "Status", html: 1, f: r => `<span class="pill ${r.status === 200 && !r.error_code ? "ok" : r.status < 500 && r.error_code !== "midstream_error" ? "warn" : "err"}">${esc(r.status)}${r.error_code ? " " + esc(r.error_code) : ""}</span>` },
+    { h: "Route", f: r => (r.requested_model || "") + " → " + (r.provider ? r.provider + "/" + r.model : "–") },
+    { h: "Flags", f: r => [r.stream && "stream", r.fallback && "fallback", r.cache_hit && "cache", r.schema_state, r.agent_session && "agent"].filter(Boolean).join(" · ") },
+    { h: "Tokens", f: r => r.total_tokens, num: 1 }, { h: "Cost", f: r => inr(r.cost_inr), num: 1 },
+    { h: "Latency", f: r => ms(r.latency_ms), num: 1 }, { h: "Overhead", f: r => ms(r.overhead_ms), num: 1 }],
+    t.data, async (r) => {
+      const d = await api(`/api/traces/${encodeURIComponent(r.id)}`);
+      document.getElementById("detailTitle").textContent = d.id;
+      document.getElementById("detailBody").textContent = JSON.stringify(d, null, 2);
+      document.getElementById("detail").showModal();
+    });
+}
+
+document.getElementById("refresh").onclick = load;
+document.getElementById("window").onchange = load;
+document.getElementById("team").onchange = load;
+load().catch(e => document.getElementById("kpis").innerHTML = kpi("Error", "Could not load metrics", String(e)));
+setInterval(() => load().catch(() => {}), 5000);
+</script>
+</body>
+</html>

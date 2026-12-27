@@ -10,7 +10,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 2 | M2 routing policies, retries with backoff, fallback, circuit breaker, chaos header | Done |
 | 3 | M3 budgets (tokens and ₹), per-key RPM, usage accounting | Done |
 | 4 | M5 guardrails: PII redaction, blocked topics, JSON-schema validation with repair | Done |
-| 5 | M7 async traces and dashboard | Next |
+| 5 | M7 async trace pipeline, metrics API, dashboard | Done |
+| 6 | M6 prompt registry and evals | Next |
 
 ## Run locally (no Docker needed)
 
@@ -24,6 +25,8 @@ cp .env.example .env          # add GROQ_API_KEY / GEMINI_API_KEY when you have 
 Check it with the OpenAI SDK: `.venv/bin/python -m scripts.smoke`
 Chaos check (fails each provider in turn): `.venv/bin/python -m scripts.chaos`
 Breaker state: `curl localhost:8000/healthz`
+Dashboard: http://localhost:8000/dashboard (demo traffic: `.venv/bin/python -m scripts.traffic`)
+Separate trace worker (optional): `TRACE_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.trace_worker`
 Run tests: `.venv/bin/pytest -q`
 After adding real keys, see which model ids your account has: `.venv/bin/python -m scripts.list_models`
 
@@ -173,3 +176,46 @@ blocked-topic check → PII redaction → limits → provider → schema validat
 4. **Cost:** both calls are charged. The `usage` in the response is the sum of both calls, so it matches the charge.
 5. **Streaming:** with `stream: true` and a schema, the upstream call is buffered, validated, then replayed to the client as SSE chunks. The client never receives output that fails validation.
 6. **Tool calls:** responses where the model calls a tool are not schema-checked.
+
+## Observability (M7)
+
+Code: `app/tracing.py`, `app/trace_worker.py`, `app/routers/observability.py`, `app/static/dashboard.html`.
+
+```
+gateway ──XADD (background task)──▶ Redis Stream tomato:traces ──XREADGROUP──▶ trace worker ──batch insert──▶ traces table
+                                                                     ◀──XACK after commit──┘
+```
+
+**One trace per request**, including rejected and failed requests. Each trace records:
+- `requested_model`, `policy`, and the `provider` and `model` that served the request
+- every attempt, with status, ms and note (`chaos`, `probe`, `last_resort`)
+- `fallback`, `cache_hit`, `stream`, `schema_state`
+- tokens, `cost_inr` and `usage_source`
+- `latency_ms`, `upstream_ms`, `overhead_ms` (gateway time with provider time removed) and `ttft_ms` for streams
+- `status` and `error_code`
+- PII counts, and request and response previews. Previews are masked again because a model can echo PII.
+- `agent_session`, from the `X-Tomato-Session` header
+
+**Never blocks a request.** The handler only schedules `XADD` as a background task and doesn't wait for it. If Redis is slow or down, the trace is dropped and counted in `pipeline.dropped` on the metrics endpoint, and the request is unaffected. A test covers this with a queue that hangs and one that raises. A stream response is traced when the stream ends, including when the client disconnects.
+
+**At-least-once delivery, written once.** The worker reads through a consumer group and acks entries only after the database commit. If the worker crashes, its entries stay pending, and `XAUTOCLAIM` gives them to another worker after 60 s. Inserts use `ON CONFLICT DO NOTHING` on the request id, so a redelivered entry never creates a duplicate row. The stream is capped at about 100k entries with `MAXLEN ~`.
+
+**Where the worker runs.**
+- *In-process (default):* `TRACE_WORKER_INPROCESS=true`, for single-host deploys.
+- *Separate service:* `python -m app.trace_worker`. Several workers can run at once because they share the consumer group.
+
+**Metrics:** `GET /api/metrics?window=15m|1h|24h|7d&team=` returns:
+- p50 and p95 latency, TTFT, and gateway overhead
+- error rate (5xx and mid-stream failures) and 4xx rejected rate
+- spend and tokens, by team and by provider
+- per-provider attempt failure rate (chaos attempts excluded)
+- fallback rate and cache hit rate
+- a time series, and trace queue lag
+
+**Traces:** `GET /api/traces?team=&session=&errors_only=` and `GET /api/traces/{id}`.
+
+**Dashboard:** `GET /dashboard`. It auto-refreshes every 5 s, has team and window filters, and opens trace details on click.
+
+**Admin auth:** set `ADMIN_TOKEN` and the dashboard and trace APIs require `Authorization: Bearer <token>` or `?token=`. They are open when it's unset, for local use only.
+
+The traces table is the durable spend ledger. Redis budget counters are fast enforcement state, and their sum matches the traces exactly (a test checks this).

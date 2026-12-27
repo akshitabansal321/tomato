@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     breaker_window_s: float = 60.0
     breaker_probe_ttl_s: float = 10.0
 
+    # Observability (M7)
+    trace_worker_inprocess: bool = True   # false when running `python -m app.trace_worker` separately
+    trace_worker_autostart: bool = True   # tests drive the worker by hand
+    admin_token: str = ""                 # protects dashboard and trace APIs when set
+
     # Guardrails (M5)
     pii_redaction: bool = True
 

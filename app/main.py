@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 import httpx
@@ -13,8 +15,10 @@ from app.db import init_db
 from app.guardrails import install_log_redaction
 from app.limits import Limits, MemoryLimits, RedisLimits
 from app.providers.registry import build_registry
-from app.routers import chat, eval_hooks
+from app.routers import chat, eval_hooks, observability
 from app.tasks import drain
+from app.trace_worker import TraceWorker
+from app.tracing import MemoryQueue, RedisStreamQueue
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 install_log_redaction()
@@ -43,15 +47,36 @@ async def lifespan(app: FastAPI):
     app.state.breaker = build_breaker(s, redis)
     app.state.limits = (Limits(RedisLimits(redis), MemoryLimits(), s.budget_period) if redis is not None
                         else Limits(MemoryLimits(), None, s.budget_period))
+
+    # Traces: the gateway publishes, a worker writes. The worker gets its own Redis client
+    # because XREADGROUP blocks longer than the hot-path socket timeout.
+    worker_redis = None
+    if redis is not None:
+        app.state.trace_queue = RedisStreamQueue(redis)
+        if s.trace_worker_inprocess:
+            worker_redis = aioredis.from_url(s.redis_url)
+            worker_queue = RedisStreamQueue(worker_redis, consumer=f"inproc-{os.getpid()}")
+    else:
+        app.state.trace_queue = worker_queue = MemoryQueue()
+    app.state.trace_worker = TraceWorker(worker_queue) if s.trace_worker_inprocess else None
+    worker_task = (asyncio.create_task(app.state.trace_worker.run())
+                   if app.state.trace_worker and s.trace_worker_autostart else None)
     yield
     await drain()
+    if worker_task:
+        app.state.trace_worker.stop()
+        worker_task.cancel()
+        await asyncio.gather(worker_task, return_exceptions=True)
     await client.aclose()
     if redis is not None:
         await redis.aclose()
+    if worker_redis is not None:
+        await worker_redis.aclose()
 
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
 app.include_router(chat.router)
+app.include_router(observability.router)
 if get_settings().eval_hooks_enabled:
     app.include_router(eval_hooks.router)
 
