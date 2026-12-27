@@ -13,13 +13,14 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 5 | M7 async trace pipeline, metrics API, dashboard | Done |
 | 6 | M6 prompt registry, eval datasets, background eval runner, promotion | Done |
 | 7 | M4 semantic cache, M8 refund agent | Done |
-| 8 | Deployment, load test (G2), admin UI (G1), bonus | Next |
+| 8 | Deployment files (Dockerfile, render.yaml), deployment verification script | Done, not yet deployed |
+| 9 | Load test (G2), admin UI (G1), bonus | Next |
 
 ## Run locally (no Docker needed)
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements-dev.txt   # runtime deps plus pytest, openai SDK, pgserver
 cp .env.example .env          # add GROQ_API_KEY / GEMINI_API_KEY when you have them
 .venv/bin/uvicorn app.main:app --port 8000
 ```
@@ -327,3 +328,47 @@ The agent is a loop around `POST /v1/chat/completions` and calls no LLM provider
 - A model that ignores the eligibility result and calls `process_refund` anyway is blocked. Tests cover this.
 
 **Reliability.** A 429 from the gateway is waited out using `Retry-After`. Any other gateway error stops the conversation with a clear message. A conversation is capped at 6 tool rounds.
+
+## Deployment (Render, free plans)
+
+Files: `Dockerfile`, `render.yaml` (a Blueprint: gateway + Postgres + Key Value), `scripts/verify_deployment.py`.
+
+```
+Render web service (Docker, free)  ──▶  Render Postgres (free)    teams, keys, prompts, evals, traces (the ledger)
+  gateway + trace worker + eval worker      Render Key Value (free)   rate limits, budget counters, breaker, trace queue, cache
+  in one process
+```
+
+**Steps.**
+1. Push the repo to a public GitHub repository. The brief requires it to be public.
+2. Make the secrets: `python -c "import secrets; print(secrets.token_urlsafe(24))"` for `ADMIN_TOKEN`. Use a URL-safe token, because the dashboard link carries it as `?token=`.
+3. Render dashboard → New → Blueprint → select the repo. Render asks for the values marked `sync: false`: `ADMIN_TOKEN`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `GROQ_MODELS`, `GEMINI_MODELS`. Model ids must be ones your keys can call. Check them locally with `python -m scripts.list_models`.
+4. When the deploy is live, run the checks: `python -m scripts.verify_deployment https://<service>.onrender.com <ADMIN_TOKEN>`.
+5. Dashboard: `https://<service>.onrender.com/dashboard?token=<ADMIN_TOKEN>`.
+
+**Environment variables.** `render.yaml` sets them. `DATABASE_URL` accepts Render's `postgres://` and `postgresql://` URLs, and the gateway converts them for its async driver.
+
+| Variable | Value on Render |
+|---|---|
+| `DATABASE_URL`, `REDIS_URL` | linked to the Postgres and Key Value instances by the Blueprint |
+| `EVAL_HOOKS_ENABLED` | `true`, enables `POST /api/eval/team` and `GET /api/eval/providers` for the graders' tests |
+| `MOCK_ENABLED` | `false`, so `/api/eval/providers` lists only real providers |
+| `TRACE_STREAM_MAXLEN` | `5000`, because the free Key Value instance is small |
+| `SEMANTIC_CACHE_MAX_ENTRIES_PER_CONTEXT` | `200`, for the same reason |
+| `ADMIN_TOKEN` | protects `/dashboard`, `/api/metrics`, `/api/traces` |
+
+**What the free plans do to this project.**
+
+| Free-plan behavior | Effect | What to do |
+|---|---|---|
+| Web service sleeps after 15 idle minutes and takes about a minute to wake | The first request after a pause can time out | Ping `/healthz` every 5 minutes with a free monitor such as UptimeRobot. Wake the service yourself before a demo. |
+| Postgres expires 30 days after creation | Traces, prompts and keys are lost after that | Fine for an evaluation. Back up or upgrade for anything longer. |
+| Key Value has no persistence and little memory | A restart resets rate-limit and budget counters. The trace ledger in Postgres is not affected. | The policy is `noeviction`: when full, Redis refuses writes and the gateway falls back to per-process counters, instead of silently evicting budget data. |
+| No free background workers | Not needed: the trace and eval workers run inside the web service | Don't set `TRACE_WORKER_INPROCESS=false` on free plans. |
+| 512 MB RAM, 0.1 CPU | Plenty for one process. Slower under load. | Run the load test against the deployed URL to get real numbers. |
+
+**Checks done before deploying.**
+- `python -m scripts.run_tests_on_postgres` runs the full test suite against a real Postgres (embedded, no Docker needed): 154 passed.
+- The container start command was run with a virtualenv holding only `requirements.txt`, which is what the image installs. The app started, served `/healthz`, the eval hooks and the dashboard.
+- The Docker image itself has not been built on the dev laptop (no Docker permission), so Render's first build is its first build.
+- `scripts/verify_deployment.py` was run against a local mock-only instance. Everything passed except the "2 real providers" check, as expected.

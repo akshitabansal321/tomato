@@ -1,0 +1,52 @@
+# Render Blueprint: gateway + Postgres + Key Value (Redis-compatible), all on free plans.
+# Deploy: Render dashboard -> New -> Blueprint -> pick this repo. Details in README, "Deployment".
+services:
+  - type: web
+    name: tomato-gateway
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-kv
+          property: connectionString
+      # Secrets and account-specific values: Render asks for these when the Blueprint is created
+      - key: ADMIN_TOKEN        # protects /dashboard, /api/metrics, /api/traces. Use a URL-safe value.
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_MODELS        # e.g. openai/gpt-oss-20b,openai/gpt-oss-120b
+        sync: false
+      - key: GEMINI_MODELS      # a model id your key can call; see scripts/list_models.py
+        sync: false
+      # Fixed settings
+      - key: EVAL_HOOKS_ENABLED # the /api/eval/* test hooks the graders call
+        value: "true"
+      - key: MOCK_ENABLED       # only real providers in production
+        value: "false"
+      - key: TRACE_STREAM_MAXLEN  # the free Key Value instance is small
+        value: "5000"
+      - key: SEMANTIC_CACHE_MAX_ENTRIES_PER_CONTEXT
+        value: "200"
+      - key: PYTHONUNBUFFERED
+        value: "1"
+  - type: keyvalue
+    name: tomato-kv
+    plan: free
+    ipAllowList: []             # private network only
+    maxmemoryPolicy: noeviction # a full instance refuses writes (the gateway degrades safely) instead of evicting budget counters
+
+databases:
+  - name: tomato-db
+    plan: free
+    databaseName: tomato
+    user: tomato
+    ipAllowList: []             # private network only

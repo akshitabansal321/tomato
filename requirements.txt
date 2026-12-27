@@ -6,8 +6,5 @@ aiosqlite
 asyncpg
 redis==8.2.1
 pydantic-settings
-pytest
-pytest-asyncio
-openai
 jsonschema
 numpy

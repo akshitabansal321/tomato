@@ -4,7 +4,9 @@ import tempfile
 # Offline config: only mock providers, fresh sqlite file. Must run before app imports.
 _database_path = os.path.join(tempfile.mkdtemp(), "test.db")
 os.environ.update({
-    "DATABASE_URL": f"sqlite+aiosqlite:///{_database_path}",
+    # TEST_DATABASE_URL runs the whole suite on a real database, e.g. Postgres
+    "DATABASE_URL": os.environ.get("TEST_DATABASE_URL") or f"sqlite+aiosqlite:///{_database_path}",
+    "DATABASE_NULL_POOL": "true" if os.environ.get("TEST_DATABASE_URL") else "false",
     "EVAL_HOOKS_ENABLED": "true",
     "MOCK_ENABLED": "true",
     "GROQ_API_KEY": "",

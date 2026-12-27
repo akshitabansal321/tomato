@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,7 @@ class Settings(BaseSettings):
     mock_latency_ms: int = 0
 
     database_url: str = "sqlite+aiosqlite:///./tomato.db"
+    database_null_pool: bool = False      # tests only: pytest makes a new event loop per test, pooled connections can't follow
     redis_url: str = "redis://localhost:6379/0"
 
     eval_hooks_enabled: bool = False
@@ -25,6 +27,11 @@ class Settings(BaseSettings):
     upstream_timeout_s: float = 30.0
 
     # Default policy for new teams
+    @field_validator("database_url")
+    @classmethod
+    def _normalize_database_url(cls, value: str) -> str:
+        return normalize_database_url(value)
+
     default_routing_policy: str = "cheapest"
     default_rpm: int = 60
     auth_cache_ttl_s: float = 30.0
@@ -43,6 +50,7 @@ class Settings(BaseSettings):
     breaker_probe_ttl_s: float = 10.0
 
     # Observability (M7)
+    trace_stream_maxlen: int = 20000      # entries kept in the Redis trace stream (keep small on small Redis)
     trace_worker_inprocess: bool = True   # false when running `python -m app.trace_worker` separately
     trace_worker_autostart: bool = True   # tests drive the worker by hand
     admin_token: str = ""                 # protects dashboard and trace APIs when set
@@ -71,6 +79,14 @@ class Settings(BaseSettings):
     # Budgets and limits (M3)
     budget_period: str = "month"          # month | total
     completion_estimate_tokens: int = 1024  # reservation size when the request sets no max_tokens
+
+
+def normalize_database_url(url: str) -> str:
+    """Hosts hand out postgres:// or postgresql:// URLs. The async driver needs its own scheme."""
+    for plain_scheme in ("postgres://", "postgresql://"):
+        if url.startswith(plain_scheme):
+            return "postgresql+asyncpg://" + url[len(plain_scheme):]
+    return url
 
 
 @lru_cache

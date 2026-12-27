@@ -73,10 +73,10 @@ async def lifespan(app: FastAPI):
     # because XREADGROUP blocks longer than the hot-path socket timeout.
     worker_redis = None
     if redis is not None:
-        app.state.trace_queue = RedisStreamQueue(redis)
+        app.state.trace_queue = RedisStreamQueue(redis, maxlen=settings.trace_stream_maxlen)
         if settings.trace_worker_inprocess:
             worker_redis = aioredis.from_url(settings.redis_url)
-            worker_queue = RedisStreamQueue(worker_redis, consumer=f"inproc-{os.getpid()}")
+            worker_queue = RedisStreamQueue(worker_redis, maxlen=settings.trace_stream_maxlen, consumer=f"inproc-{os.getpid()}")
     else:
         app.state.trace_queue = worker_queue = MemoryQueue()
     app.state.trace_worker = TraceWorker(worker_queue) if settings.trace_worker_inprocess else None
