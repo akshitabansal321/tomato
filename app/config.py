@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     breaker_window_s: float = 60.0
     breaker_probe_ttl_s: float = 10.0
 
+    # Guardrails (M5)
+    pii_redaction: bool = True
+
     # Budgets and limits (M3)
     budget_period: str = "month"          # month | total
     completion_estimate_tokens: int = 1024  # reservation size when the request sets no max_tokens

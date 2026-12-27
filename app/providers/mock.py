@@ -50,6 +50,12 @@ class MockProvider(Provider):
             return None, [call]
         if last.get("role") == "tool":
             return f"Mock answer using tool result: {str(last.get('content'))[:200]}", None
+        rf = body.get("response_format") or {}
+        if rf.get("type") == "json_schema":
+            schema = (rf.get("json_schema") or {}).get("schema") or {}
+            return json.dumps(_sample_args(schema)), None
+        if rf.get("type") == "json_object":
+            return json.dumps({"reply": "mock"}), None
         content = last.get("content")
         text = content if isinstance(content, str) else json.dumps(content)
         return f"Mock reply to: {text[:200]}", None

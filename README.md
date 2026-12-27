@@ -9,7 +9,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 1 | M1 gateway: chat completions, SSE streaming, tool calls, per-team keys, eval test hooks | Done |
 | 2 | M2 routing policies, retries with backoff, fallback, circuit breaker, chaos header | Done |
 | 3 | M3 budgets (tokens and ₹), per-key RPM, usage accounting | Done |
-| 4 | M5 guardrails, then M7 traces, M6 prompts and evals, M4 cache, M8 agent | Next |
+| 4 | M5 guardrails: PII redaction, blocked topics, JSON-schema validation with repair | Done |
+| 5 | M7 async traces and dashboard | Next |
 
 ## Run locally (no Docker needed)
 
@@ -137,3 +138,38 @@ Every response includes `x-ratelimit-limit-requests` and `x-ratelimit-remaining-
 - Budget period: `BUDGET_PERIOD=month` (the default; counters reset each calendar month, UTC) or `total`.
 - Prices: list prices per model in `app/catalog.py`, converted with `USD_TO_INR`. Free-tier calls are still charged at list price, so spend shows what the traffic would really cost.
 - Redis down: limits fall back to per-process memory. Requests keep flowing, and limits are enforced per instance until Redis returns.
+
+## Guardrails (M5)
+
+Code: `app/guardrails.py`. Order inside `/v1/chat/completions`:
+blocked-topic check → PII redaction → limits → provider → schema validation and repair.
+
+**PII redaction.** Masking happens before anything else sees the request: routing, the provider, cost estimates and logs all get the masked copy.
+
+| Type | Pattern | Example |
+|---|---|---|
+| Aadhaar | 12 digits, optional space or dash between groups of 4 | `2345 6789 0123` → `[REDACTED_AADHAAR]` |
+| PAN | 5 letters, 4 digits, 1 letter | `ABCDE1234F` → `[REDACTED_PAN]` |
+| Email | standard address | `ravi@gmail.com` → `[REDACTED_EMAIL]` |
+| Phone | Indian mobile, optional `+91`, `0091` or `0` prefix, starts with 6–9; also `+CC` international numbers | `+91 98765 43210` → `[REDACTED_PHONE]` |
+
+- **Coverage:** string content, multi-part `text` content, `tool` messages, and assistant `tool_calls` arguments.
+- **Devanagari digits (०–९):** matched too, so Hindi text like `मेरा नंबर ९८७६५४३२१० है` is caught.
+- **Response header:** `x-tomato-pii-redacted: EMAIL:1,PHONE:2` reports what was masked.
+- **Logs:** a logging filter on every handler masks the same patterns in every log line, as a safety net.
+- **One-way:** masking can't be undone, so the model never sees the real values.
+- **Trade-offs:** 12-digit numbers in 4-4-4 form are treated as Aadhaar even without a valid checksum. Missing a real Aadhaar number is worse than masking an extra number. Order IDs, amounts and 6-digit pincodes are left alone.
+- **Turning it off:** `PII_REDACTION=false`.
+
+**Blocked topics.** Each team has its own `blocked_topics`, set through `POST /api/eval/team`.
+- **What's checked:** user messages only, so a system prompt that says "never discuss X" doesn't block itself.
+- **Matching:** case-insensitive, at word boundaries, with light stemming. `politics` also matches "political" and "politician", `crypto` matches "cryptocurrency", and `stock tips` matches "stock tip". `art` does not match "start".
+- **Response:** `400` with `code: blocked_topic`, before rate limits or budgets are touched. A blocked request costs nothing and doesn't count toward RPM.
+
+**JSON-schema output.** Applies to `response_format: {"type": "json_schema", ...}` (validated against the schema) and `{"type": "json_object"}` (must be an object).
+1. **Validation:** the output is validated with `jsonschema` (Draft 2020-12). Code fences and prose around the JSON are tolerated and stripped.
+2. **Repair:** if validation fails, the gateway makes one repair call. It sends the bad output, the validation errors and the schema back, first to the same model and then to the usual fallbacks. Header `x-tomato-schema: valid | repaired` says which happened.
+3. **Still invalid:** returns `502` with `code: schema_validation_failed` and the errors. Invalid output is never returned with a 200.
+4. **Cost:** both calls are charged. The `usage` in the response is the sum of both calls, so it matches the charge.
+5. **Streaming:** with `stream: true` and a schema, the upstream call is buffered, validated, then replayed to the client as SSE chunks. The client never receives output that fails validation.
+6. **Tool calls:** responses where the model calls a tool are not schema-checked.

@@ -10,12 +10,14 @@ from fastapi.responses import JSONResponse
 from app.breaker import CircuitBreaker, FailoverStore, MemoryStore, RedisStore
 from app.config import Settings, get_settings
 from app.db import init_db
+from app.guardrails import install_log_redaction
 from app.limits import Limits, MemoryLimits, RedisLimits
 from app.providers.registry import build_registry
 from app.routers import chat, eval_hooks
 from app.tasks import drain
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+install_log_redaction()
 
 
 def build_breaker(s: Settings, redis) -> CircuitBreaker:

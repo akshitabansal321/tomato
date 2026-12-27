@@ -4,6 +4,7 @@ import json
 import logging
 import time
 import uuid
+from collections import Counter
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -11,6 +12,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from app.auth import Principal, require_principal
 from app.errors import openai_error
 from app.executor import execute
+from app.guardrails import (find_blocked_topic, output_schema, redact_body,
+                            repair_messages, validate_output)
 from app.limits import INR_EXCEEDED, RPM_EXCEEDED, Decision
 from app.providers.base import Provider, ProviderError
 from app.routing import candidates, parse_chaos
@@ -108,11 +111,32 @@ async def chat_completions(
     st = request.app.state
     s = st.settings
     request_id = "req_" + uuid.uuid4().hex[:16]
+    base_headers = {"x-request-id": request_id}
+
+    # Guardrail 1: blocked topics. Checked on the original text, before anything is spent.
+    topic = find_blocked_topic(body, principal.blocked_topics)
+    if topic:
+        raise openai_error(400, f"Request blocked by team policy: topic '{topic}' is not allowed.",
+                           "blocked_topic", headers=base_headers)
+
+    # Guardrail 2: PII never leaves the gateway. Everything below sees only the redacted body.
+    pii: Counter = Counter()
+    if s.pii_redaction:
+        body, pii = redact_body(body)
+    if pii:
+        base_headers["x-tomato-pii-redacted"] = ",".join(f"{k}:{v}" for k, v in sorted(pii.items()))
+
     cands = candidates(st.registry, body.get("model"), principal.routing_policy)
     if not cands:
-        raise openai_error(503, "No providers configured.", "no_providers")
+        raise openai_error(503, "No providers configured.", "no_providers", headers=base_headers)
+    chaos = parse_chaos(x_tomato_chaos)
+    schema = output_schema(body)
     stream = bool(body.get("stream"))
-    call = _stream_call(s.first_token_timeout_s) if stream else _complete_call(s.upstream_timeout_s)
+    want_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+    # Schema output must be validated before the client sees it, so the upstream call is buffered
+    upstream_stream = stream and schema is None
+    if not upstream_stream:
+        body = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
 
     # Rate limit + budget check and cost reservation: one Redis round trip
     prompt_est = estimate_prompt_tokens(body)
@@ -121,48 +145,89 @@ async def chat_completions(
     est_inr = max(c.cost_inr(prompt_est, completion_est, s.usd_to_inr) for c in cands[:3])
     dec = await st.limits.admit(principal.key_id, principal.rpm, principal.team_id,
                                 principal.budget_inr, principal.budget_tokens, est_inr, est_tokens)
-    rl_headers = {"x-request-id": request_id,
+    rl_headers = {**base_headers,
                   "x-ratelimit-limit-requests": str(principal.rpm),
                   "x-ratelimit-remaining-requests": str(dec.rpm_remaining)}
     if not dec.ok:
         raise _limit_error(dec, principal, rl_headers)
     admitted_at = time.time()
 
-    def settle(usage: Usage | None) -> float:
+    def settle(cost: float, tokens: int) -> None:
         """Swaps the reservation for the real cost. Runs in the background."""
-        cost = target.cost_inr(usage.prompt_tokens, usage.completion_tokens, s.usd_to_inr) if usage else 0.0
-        spawn(st.limits.settle(principal.team_id, est_inr, est_tokens, cost,
-                               usage.total if usage else 0, admitted_at))
-        return cost
+        spawn(st.limits.settle(principal.team_id, est_inr, est_tokens, cost, tokens, admitted_at))
 
+    def cost_of(model, usage: Usage) -> float:
+        return model.cost_inr(usage.prompt_tokens, usage.completion_tokens, s.usd_to_inr)
+
+    complete = _complete_call(s.upstream_timeout_s)
+    call = _stream_call(s.first_token_timeout_s) if upstream_stream else complete
     try:
         result, target, attempts, breaker_state = await execute(
-            st.registry, st.breaker, s, cands, parse_chaos(x_tomato_chaos), body, call)
+            st.registry, st.breaker, s, cands, chaos, body, call)
     except Exception as e:
-        target = cands[0]
-        settle(None)  # nothing was served, release the reservation
+        settle(0.0, 0)  # nothing was served, release the reservation
         if hasattr(e, "headers"):
             e.headers = {**(e.headers or {}), **rl_headers}
         raise
 
-    # Read by tracing (M7)
-    request.state.route = {"request_id": request_id, "provider": target.provider, "model": target.model,
-                           "attempts": [a.as_dict() for a in attempts],
-                           "fallback": target.model != cands[0].model or len(attempts) > 1}
-    headers = {**rl_headers, "x-tomato-provider": target.provider,
-               "x-tomato-model": target.model, "x-tomato-attempts": str(len(attempts)),
-               "x-tomato-fallback": str(request.state.route["fallback"]).lower()}
+    def route_headers() -> dict:
+        request.state.route = {"request_id": request_id, "provider": target.provider, "model": target.model,
+                               "attempts": [a.as_dict() for a in attempts],
+                               "fallback": target.model != cands[0].model or len(attempts) > 1}
+        return {**rl_headers, "x-tomato-provider": target.provider,
+                "x-tomato-model": target.model, "x-tomato-attempts": str(len(attempts)),
+                "x-tomato-fallback": str(request.state.route["fallback"]).lower()}
 
-    if not stream:
-        usage = from_provider(result.get("usage")) or Usage(
-            prompt_est, _chars_to_tokens(json.dumps(result.get("choices", []))), "estimated")
-        cost = settle(usage)
+    if not upstream_stream:
+        usage = _usage_of(result, prompt_est)
+        cost, tokens = cost_of(target, usage), usage.total
+        schema_state = None
+
+        # Guardrail 3: JSON-schema output, with one automatic repair call
+        if schema is not None and not _message(result).get("tool_calls"):
+            content = _message(result).get("content")
+            data, errors = validate_output(content, schema)
+            schema_state = "valid"
+            if errors:
+                log.info("%s schema invalid on %s, repairing: %s", request_id, target.model, errors[:3])
+                repair_body = {**body, "messages": repair_messages(body["messages"], content, errors, schema)}
+                repair_cands = [target] + [c for c in cands if c.model != target.model]
+                try:
+                    result, target, more, _ = await execute(
+                        st.registry, st.breaker, s, repair_cands, chaos, repair_body, complete)
+                except Exception:
+                    settle(cost, tokens)
+                    raise
+                attempts = attempts + more
+                usage2 = _usage_of(result, estimate_prompt_tokens(repair_body))
+                cost, tokens = cost + cost_of(target, usage2), tokens + usage2.total
+                usage = Usage(usage.prompt_tokens + usage2.prompt_tokens,
+                              usage.completion_tokens + usage2.completion_tokens,
+                              "provider" if "estimated" not in (usage.source, usage2.source) else "estimated")
+                data, errors = validate_output(_message(result).get("content"), schema)
+                schema_state = "repaired"
+            if errors:
+                settle(cost, tokens)
+                raise openai_error(502, "Model output did not match the JSON schema after one repair "
+                                        "attempt: " + "; ".join(errors), "schema_validation_failed",
+                                   headers=route_headers())
+            _message(result)["content"] = json.dumps(data, ensure_ascii=False)  # strip fences/prose
+            result["usage"] = {"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
+                               "total_tokens": usage.total}
+
+        settle(cost, tokens)
+        headers = route_headers()
         headers["x-tomato-cost-inr"] = f"{cost:.10f}"
         headers["x-tomato-usage-source"] = usage.source
-        return JSONResponse(result, headers=headers)
+        if schema_state:
+            headers["x-tomato-schema"] = schema_state
+        if not stream:
+            return JSONResponse(result, headers=headers)
+        return StreamingResponse(_replay_as_stream(result, want_usage), media_type="text/event-stream",
+                                 headers={**headers, "Cache-Control": "no-cache"})
 
+    headers = route_headers()
     first, agen = result
-    want_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
     async def relay():
         usage = None
@@ -192,12 +257,41 @@ async def chat_completions(
             yield _sse({"error": {"message": msg, "type": "api_error", "code": "upstream_error"}})
         finally:
             # Also runs when the client disconnects. Charge what was generated so far.
-            settle(from_provider(usage) or Usage(prompt_est, _chars_to_tokens(streamed_chars), "estimated"))
+            u = from_provider(usage) or Usage(prompt_est, _chars_to_tokens(streamed_chars), "estimated")
+            settle(cost_of(target, u), u.total)
             await agen.aclose()
         yield _sse("[DONE]")
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={**headers, "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _message(resp: dict) -> dict:
+    choices = resp.get("choices") or [{}]
+    return choices[0].setdefault("message", {})
+
+
+def _usage_of(resp: dict, prompt_est: int) -> Usage:
+    return from_provider(resp.get("usage")) or Usage(
+        prompt_est, _chars_to_tokens(json.dumps(resp.get("choices", []))), "estimated")
+
+
+async def _replay_as_stream(resp: dict, want_usage: bool):
+    """Sends a finished (validated) completion as OpenAI-style SSE chunks."""
+    base = {"id": resp.get("id"), "object": "chat.completion.chunk",
+            "created": resp.get("created"), "model": resp.get("model")}
+    for i, ch in enumerate(resp.get("choices") or []):
+        msg = ch.get("message") or {}
+        yield _sse({**base, "choices": [{"index": i, "delta": {"role": "assistant", "content": ""},
+                                         "finish_reason": None}]})
+        delta = {"content": msg.get("content")} if msg.get("content") is not None else {}
+        if msg.get("tool_calls"):
+            delta["tool_calls"] = [{**tc, "index": j} for j, tc in enumerate(msg["tool_calls"])]
+        yield _sse({**base, "choices": [{"index": i, "delta": delta, "finish_reason": None}]})
+        yield _sse({**base, "choices": [{"index": i, "delta": {}, "finish_reason": ch.get("finish_reason")}]})
+    if want_usage and resp.get("usage"):
+        yield _sse({**base, "choices": [], "usage": resp["usage"]})
+    yield _sse("[DONE]")
 
 
 @router.get("/v1/usage")
