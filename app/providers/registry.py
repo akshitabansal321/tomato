@@ -33,9 +33,14 @@ def build_registry(settings: Settings, client: httpx.AsyncClient) -> Registry:
         providers.append(OpenAICompatProvider(
             "groq", "https://api.groq.com/openai/v1", settings.groq_api_key, split_csv(settings.groq_models), client))
     if settings.gemini_api_key:
+        # Gemini's /models endpoint returns ids like "models/gemini-2.5-flash".
+        # Strip the prefix so catalog lookups and .env values stay consistent.
+        gemini_model_ids = [
+            model_id.removeprefix("models/") for model_id in split_csv(settings.gemini_models)
+        ]
         providers.append(OpenAICompatProvider(
             "gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
-            settings.gemini_api_key, split_csv(settings.gemini_models), client))
+            settings.gemini_api_key, gemini_model_ids, client))
     if settings.openrouter_api_key and settings.openrouter_models:
         providers.append(OpenAICompatProvider(
             "openrouter", "https://openrouter.ai/api/v1", settings.openrouter_api_key,

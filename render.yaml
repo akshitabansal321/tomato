@@ -25,7 +25,7 @@ services:
         sync: false
       - key: GROQ_MODELS        # e.g. openai/gpt-oss-20b,openai/gpt-oss-120b
         sync: false
-      - key: GEMINI_MODELS      # a model id your key can call; see scripts/list_models.py
+      - key: GEMINI_MODELS      # working models as of 2025: gemini-3.5-flash-lite,gemini-3.5-flash
         sync: false
       # Fixed settings
       - key: EVAL_HOOKS_ENABLED # the /api/eval/* test hooks the graders call

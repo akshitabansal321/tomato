@@ -26,6 +26,8 @@ KNOWN: dict[str, tuple[float, float, int, int]] = {
     "qwen/qwen3-32b": (0.29, 0.59, 7, 8),
     "gemini-2.5-flash-lite": (0.10, 0.40, 6, 8),
     "gemini-2.5-flash": (0.30, 2.50, 8, 6),
+    "gemini-3.5-flash-lite": (0.10, 0.40, 6, 8),
+    "gemini-3.5-flash": (0.30, 2.50, 8, 6),
     "mock-fast": (0.05, 0.10, 3, 10),
     "mock-smart": (1.00, 4.00, 9, 4),
 }
