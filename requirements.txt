@@ -9,4 +9,4 @@ hiredis
 pydantic-settings
 jsonschema
 numpy
-"mcp[cli]"
+mcp[cli]
