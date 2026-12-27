@@ -36,11 +36,15 @@ class Settings(BaseSettings):
     max_attempts: int = 6                 # across all candidates
     request_deadline_s: float = 60.0      # stop trying new candidates after this
     first_token_timeout_s: float = 15.0   # streaming: time allowed to get the first chunk
-    breaker_backend: str = "redis"        # redis | memory
+    state_backend: str = "redis"          # redis | memory, for breaker and limits
     breaker_threshold: int = 3
     breaker_cooldown_s: float = 30.0
     breaker_window_s: float = 60.0
     breaker_probe_ttl_s: float = 10.0
+
+    # Budgets and limits (M3)
+    budget_period: str = "month"          # month | total
+    completion_estimate_tokens: int = 1024  # reservation size when the request sets no max_tokens
 
 
 @lru_cache

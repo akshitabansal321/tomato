@@ -16,6 +16,7 @@ router = APIRouter(prefix="/api/eval")
 class TeamIn(BaseModel):
     rpm: int | None = Field(default=None, ge=1)
     budget_inr: float | None = Field(default=None, ge=0)
+    budget_tokens: int | None = Field(default=None, ge=0)
     blocked_topics: list[str] | None = None
     routing_policy: str | None = None
 
@@ -28,7 +29,8 @@ async def create_team(payload: TeamIn | None = None):
     raw, key_hash, prefix = generate_key()
     async with SessionLocal() as db:
         team = Team(name=f"eval-{uuid.uuid4().hex[:10]}", routing_policy=policy,
-                    budget_inr=payload.budget_inr, blocked_topics=payload.blocked_topics or [])
+                    budget_inr=payload.budget_inr,
+                    budget_tokens=payload.budget_tokens, blocked_topics=payload.blocked_topics or [])
         db.add(team)
         await db.flush()
         db.add(ApiKey(team_id=team.id, key_hash=key_hash, prefix=prefix,

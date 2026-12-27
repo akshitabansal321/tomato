@@ -8,7 +8,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 |---|---|---|
 | 1 | M1 gateway: chat completions, SSE streaming, tool calls, per-team keys, eval test hooks | Done |
 | 2 | M2 routing policies, retries with backoff, fallback, circuit breaker, chaos header | Done |
-| 3 | M3 budgets (tokens and ₹), per-key RPM, usage accounting | Next |
+| 3 | M3 budgets (tokens and ₹), per-key RPM, usage accounting | Done |
+| 4 | M5 guardrails, then M7 traces, M6 prompts and evals, M4 cache, M8 agent | Next |
 
 ## Run locally (no Docker needed)
 
@@ -39,6 +40,8 @@ Test hooks (enabled by `EVAL_HOOKS_ENABLED=true`):
 
 - `POST /api/eval/team` with optional `{"rpm", "budget_inr", "blocked_topics"}` returns `{"api_key"}`.
 - `GET /api/eval/providers` returns `{"providers": [...]}`.
+
+`GET /v1/usage` returns the caller's team spend for the current period: ₹, tokens, budget left.
 
 ## Providers
 
@@ -104,3 +107,33 @@ State lives in Redis, so every gateway instance shares it. On the hot path, the 
 **Streaming.** The gateway waits for the first upstream chunk (`FIRST_TOKEN_TIMEOUT_S`, 15 s) before it sends anything. Until then, failures fall back with nothing visible to the client. Once bytes have been sent, a failure is reported in-band as an SSE `error` event followed by `[DONE]`, and it counts toward the breaker. That point is where fallback ends on the hot path.
 
 Response headers: `x-tomato-provider`, `x-tomato-model`, `x-tomato-attempts`, `x-tomato-fallback`, `x-request-id`.
+
+## Budgets and rate limits (M3)
+
+Code: `app/limits.py`, with accounting in `app/routers/chat.py`.
+
+**Before the provider call: one atomic Redis Lua script, one round trip.**
+1. **Per-key RPM** uses a sliding window: `previous_minute × (1 − fraction of current minute elapsed) + current_minute`. This avoids the 2× burst a fixed window allows at the minute boundary.
+2. **Per-team budgets** in ₹ and in tokens: the request is rejected when `spent + reserved ≥ budget`.
+3. If both checks pass, the script counts the request and **reserves** the estimated cost. The estimate is prompt length / 4 plus `max_tokens` (default 1024), priced at the most expensive of the top 3 candidates.
+
+Rejected requests aren't counted, so a client retrying in a loop doesn't push its own reset time further out.
+
+**After the response: settled in the background.** The reservation is released and the real cost is added. The real cost uses the provider's own `usage` numbers and the price of the model that actually served the request, which may be a fallback. Streams always ask the upstream for usage (`stream_options.include_usage`), even when the client doesn't, and strip that final usage chunk unless the client asked for it. If the provider sends no usage, or the client disconnects mid-stream, the gateway charges an estimate from the characters it streamed. The `x-tomato-usage-source` header says which one was used (`provider` or `estimated`).
+
+**Why reserve?** If 20 parallel requests all checked `spent < budget` before any of them was charged, all 20 would pass. With reservations, only as many start as the remaining headroom allows. A team can overshoot by at most the gap between one request's estimate and its actual cost. A test covers this.
+
+**Errors.** Both cases return 429 with OpenAI-style bodies:
+
+| Case | `error.type` | `error.code` | Extra headers |
+|---|---|---|---|
+| RPM exceeded | `rate_limit_error` | `rate_limit_exceeded` | `Retry-After`, `x-ratelimit-reset-requests` |
+| ₹ or token budget used up | `insufficient_quota` | `budget_exceeded` | none |
+| Every upstream provider rate limited | `rate_limit_error` | `upstream_rate_limited` | `Retry-After` |
+
+Every response includes `x-ratelimit-limit-requests` and `x-ratelimit-remaining-requests`. Non-streaming responses also include `x-tomato-cost-inr`.
+
+**Settings.**
+- Budget period: `BUDGET_PERIOD=month` (the default; counters reset each calendar month, UTC) or `total`.
+- Prices: list prices per model in `app/catalog.py`, converted with `USD_TO_INR`. Free-tier calls are still charged at list price, so spend shows what the traffic would really cost.
+- Redis down: limits fall back to per-process memory. Requests keep flowing, and limits are enforced per instance until Redis returns.

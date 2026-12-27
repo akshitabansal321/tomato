@@ -10,8 +10,10 @@ from fastapi.responses import JSONResponse
 from app.breaker import CircuitBreaker, FailoverStore, MemoryStore, RedisStore
 from app.config import Settings, get_settings
 from app.db import init_db
+from app.limits import Limits, MemoryLimits, RedisLimits
 from app.providers.registry import build_registry
 from app.routers import chat, eval_hooks
+from app.tasks import drain
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -32,12 +34,15 @@ async def lifespan(app: FastAPI):
     )
     # Short socket timeouts: a slow Redis must not stall the hot path
     redis = (aioredis.from_url(s.redis_url, socket_timeout=0.25, socket_connect_timeout=0.25)
-             if s.breaker_backend == "redis" else None)
+             if s.state_backend == "redis" else None)
     app.state.settings = s
     app.state.redis = redis
     app.state.registry = build_registry(s, client)
     app.state.breaker = build_breaker(s, redis)
+    app.state.limits = (Limits(RedisLimits(redis), MemoryLimits(), s.budget_period) if redis is not None
+                        else Limits(MemoryLimits(), None, s.budget_period))
     yield
+    await drain()
     await client.aclose()
     if redis is not None:
         await redis.aclose()

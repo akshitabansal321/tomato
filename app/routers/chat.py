@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import time
 import uuid
 
 from fastapi import APIRouter, Depends, Header, Request
@@ -10,8 +11,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from app.auth import Principal, require_principal
 from app.errors import openai_error
 from app.executor import execute
+from app.limits import INR_EXCEEDED, RPM_EXCEEDED, Decision
 from app.providers.base import Provider, ProviderError
 from app.routing import candidates, parse_chaos
+from app.tasks import spawn
+from app.usage import Usage, estimate_prompt_tokens, from_provider, requested_completion_tokens
 
 router = APIRouter()
 log = logging.getLogger("tomato.chat")
@@ -29,6 +33,33 @@ def _validate(body: dict) -> None:
 def _sse(obj: dict | str) -> bytes:
     data = obj if isinstance(obj, str) else json.dumps(obj, separators=(",", ":"))
     return f"data: {data}\n\n".encode()
+
+
+def _chars_to_tokens(text_or_len) -> int:
+    n = text_or_len if isinstance(text_or_len, int) else len(text_or_len)
+    return max(1, n // 4) if n else 0
+
+
+def _inr(x: float) -> str:
+    # 2 decimals for normal amounts, significant digits for tiny ones
+    return f"{x:.2f}" if x >= 1 or x == 0 else f"{x:.3g}"
+
+
+def _limit_error(dec: Decision, p: Principal, headers: dict):
+    if dec.code == RPM_EXCEEDED:
+        return openai_error(
+            429, f"Rate limit reached for this API key: {p.rpm} requests per minute. "
+                 f"Retry in {dec.retry_after_s}s.",
+            "rate_limit_exceeded", "rate_limit_error",
+            headers={**headers, "Retry-After": str(dec.retry_after_s),
+                     "x-ratelimit-reset-requests": f"{dec.retry_after_s}s"})
+    if dec.code == INR_EXCEEDED:
+        msg = (f"Team '{p.team_name}' has used its budget: spent ₹{_inr(dec.spent_inr)} "
+               f"of ₹{_inr(p.budget_inr)} this period.")
+    else:
+        msg = (f"Team '{p.team_name}' has used its token budget: {dec.spent_tokens} "
+               f"of {p.budget_tokens} tokens this period.")
+    return openai_error(429, msg, "budget_exceeded", "insufficient_quota", headers=headers)
 
 
 def _complete_call(timeout_s: float):
@@ -83,23 +114,51 @@ async def chat_completions(
     stream = bool(body.get("stream"))
     call = _stream_call(s.first_token_timeout_s) if stream else _complete_call(s.upstream_timeout_s)
 
+    # Rate limit + budget check and cost reservation: one Redis round trip
+    prompt_est = estimate_prompt_tokens(body)
+    completion_est = requested_completion_tokens(body, s.completion_estimate_tokens)
+    est_tokens = prompt_est + completion_est
+    est_inr = max(c.cost_inr(prompt_est, completion_est, s.usd_to_inr) for c in cands[:3])
+    dec = await st.limits.admit(principal.key_id, principal.rpm, principal.team_id,
+                                principal.budget_inr, principal.budget_tokens, est_inr, est_tokens)
+    rl_headers = {"x-request-id": request_id,
+                  "x-ratelimit-limit-requests": str(principal.rpm),
+                  "x-ratelimit-remaining-requests": str(dec.rpm_remaining)}
+    if not dec.ok:
+        raise _limit_error(dec, principal, rl_headers)
+    admitted_at = time.time()
+
+    def settle(usage: Usage | None) -> float:
+        """Swaps the reservation for the real cost. Runs in the background."""
+        cost = target.cost_inr(usage.prompt_tokens, usage.completion_tokens, s.usd_to_inr) if usage else 0.0
+        spawn(st.limits.settle(principal.team_id, est_inr, est_tokens, cost,
+                               usage.total if usage else 0, admitted_at))
+        return cost
+
     try:
         result, target, attempts, breaker_state = await execute(
             st.registry, st.breaker, s, cands, parse_chaos(x_tomato_chaos), body, call)
     except Exception as e:
+        target = cands[0]
+        settle(None)  # nothing was served, release the reservation
         if hasattr(e, "headers"):
-            e.headers = {**(e.headers or {}), "x-request-id": request_id}
+            e.headers = {**(e.headers or {}), **rl_headers}
         raise
 
     # Read by tracing (M7)
     request.state.route = {"request_id": request_id, "provider": target.provider, "model": target.model,
                            "attempts": [a.as_dict() for a in attempts],
                            "fallback": target.model != cands[0].model or len(attempts) > 1}
-    headers = {"x-request-id": request_id, "x-tomato-provider": target.provider,
+    headers = {**rl_headers, "x-tomato-provider": target.provider,
                "x-tomato-model": target.model, "x-tomato-attempts": str(len(attempts)),
                "x-tomato-fallback": str(request.state.route["fallback"]).lower()}
 
     if not stream:
+        usage = from_provider(result.get("usage")) or Usage(
+            prompt_est, _chars_to_tokens(json.dumps(result.get("choices", []))), "estimated")
+        cost = settle(usage)
+        headers["x-tomato-cost-inr"] = f"{cost:.10f}"
+        headers["x-tomato-usage-source"] = usage.source
         return JSONResponse(result, headers=headers)
 
     first, agen = result
@@ -107,11 +166,17 @@ async def chat_completions(
 
     async def relay():
         usage = None
+        streamed_chars = 0
         try:
             chunk = first
             while True:
                 if chunk.get("usage"):
                     usage = chunk["usage"]
+                for ch in chunk.get("choices") or ():
+                    d = ch.get("delta") or {}
+                    streamed_chars += len(d.get("content") or "")
+                    for tc in d.get("tool_calls") or ():
+                        streamed_chars += len((tc.get("function") or {}).get("arguments") or "")
                 is_usage_only = not chunk.get("choices") and chunk.get("usage")
                 if want_usage or not is_usage_only:
                     chunk.pop("x_groq", None)
@@ -123,15 +188,30 @@ async def chat_completions(
             # Bytes already sent, so no fallback is possible. Report in-band, OpenAI style.
             msg = e.message if isinstance(e, ProviderError) else f"{type(e).__name__}: {e}"
             log.warning("%s mid-stream failure on %s: %s", request_id, target.provider, msg)
-            await st.breaker.on_failure(target.provider, breaker_state)
+            spawn(st.breaker.on_failure(target.provider, breaker_state))
             yield _sse({"error": {"message": msg, "type": "api_error", "code": "upstream_error"}})
         finally:
+            # Also runs when the client disconnects. Charge what was generated so far.
+            settle(from_provider(usage) or Usage(prompt_est, _chars_to_tokens(streamed_chars), "estimated"))
             await agen.aclose()
-        # `usage` feeds budget accounting (M3) and traces (M7)
         yield _sse("[DONE]")
 
     return StreamingResponse(relay(), media_type="text/event-stream",
                              headers={**headers, "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.get("/v1/usage")
+async def team_usage(request: Request, p: Principal = Depends(require_principal)):
+    """Current-period spend for the caller's team."""
+    lim = request.app.state.limits
+    inr, tokens = await lim.spent(p.team_id)
+    return {
+        "team": p.team_name, "period": lim.period,
+        "spent_inr": round(inr, 8), "budget_inr": p.budget_inr,
+        "remaining_inr": None if p.budget_inr is None else round(max(0.0, p.budget_inr - inr), 8),
+        "tokens": tokens, "budget_tokens": p.budget_tokens,
+        "rpm_limit": p.rpm,
+    }
 
 
 @router.get("/v1/models")
