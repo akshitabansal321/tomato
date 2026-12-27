@@ -10,7 +10,7 @@ from sqlalchemy.orm import selectinload
 from app.config import get_settings
 from app.db import SessionLocal
 from app.errors import openai_error
-from app.models import ApiKey
+from app.models import ApiKey, Team
 
 
 @dataclass(frozen=True)
@@ -65,10 +65,42 @@ async def _lookup(key_hash: str) -> Principal | None:
     )
 
 
+# Keys that exist only inside this process, for in-process callers like the eval runner.
+# They never leave memory, so they can't be leaked or used from outside.
+_internal_principals: dict[str, Principal] = {}
+
+
+def issue_internal_key(principal: Principal) -> str:
+    internal_key = "tk-internal-" + secrets.token_urlsafe(32)
+    _internal_principals[hash_key(internal_key)] = principal
+    return internal_key
+
+
+def revoke_internal_key(internal_key: str) -> None:
+    _internal_principals.pop(hash_key(internal_key), None)
+
+
+async def principal_for_team(team_id: str, rpm: int, key_label: str) -> Principal | None:
+    """Builds a principal for work done on a team's behalf (budgets and policy still apply)."""
+    async with SessionLocal() as session:
+        team = await session.get(Team, team_id)
+    if team is None:
+        return None
+    return Principal(
+        key_id=f"{key_label}:{team.id}", key_prefix=key_label[:16], rpm=rpm,
+        team_id=team.id, team_name=team.name, routing_policy=team.routing_policy,
+        budget_inr=team.budget_inr, budget_tokens=team.budget_tokens,
+        blocked_topics=tuple(team.blocked_topics or ()),
+    )
+
+
 async def require_principal(authorization: str | None = Header(default=None)) -> Principal:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise openai_error(401, "Missing API key. Send 'Authorization: Bearer <key>'.", "invalid_api_key")
     key_hash = hash_key(authorization[7:].strip())
+    internal_principal = _internal_principals.get(key_hash)
+    if internal_principal is not None:
+        return internal_principal
 
     now = time.monotonic()
     cached_entry = _cache.get(key_hash)

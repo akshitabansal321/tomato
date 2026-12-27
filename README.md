@@ -11,7 +11,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 3 | M3 budgets (tokens and ₹), per-key RPM, usage accounting | Done |
 | 4 | M5 guardrails: PII redaction, blocked topics, JSON-schema validation with repair | Done |
 | 5 | M7 async trace pipeline, metrics API, dashboard | Done |
-| 6 | M6 prompt registry and evals | Next |
+| 6 | M6 prompt registry, eval datasets, background eval runner, promotion | Done |
+| 7 | M4 semantic cache | Next |
 
 ## Run locally (no Docker needed)
 
@@ -26,6 +27,8 @@ Check it with the OpenAI SDK: `.venv/bin/python -m scripts.smoke`
 Chaos check (fails each provider in turn): `.venv/bin/python -m scripts.chaos`
 Breaker state: `curl localhost:8000/healthz`
 Dashboard: http://localhost:8000/dashboard (demo traffic: `.venv/bin/python -m scripts.traffic`)
+Prompt and eval demo: `.venv/bin/python -m scripts.eval_demo`
+Separate eval worker (optional): `EVAL_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.evals`
 Separate trace worker (optional): `TRACE_WORKER_INPROCESS=false` on the gateway, then `.venv/bin/python -m app.trace_worker`
 Run tests: `.venv/bin/pytest -q`
 After adding real keys, see which model ids your account has: `.venv/bin/python -m scripts.list_models`
@@ -219,3 +222,58 @@ gateway ──XADD (background task)──▶ Redis Stream tomato:traces ──X
 **Admin auth:** set `ADMIN_TOKEN` and the dashboard and trace APIs require `Authorization: Bearer <token>` or `?token=`. They are open when it's unset, for local use only.
 
 The traces table is the durable spend ledger. Redis budget counters are fast enforcement state, and their sum matches the traces exactly (a test checks this).
+
+## Prompt registry and evals (M6)
+
+Code: `app/prompts.py`, `app/evals.py`, `app/routers/prompts.py`. All endpoints use the team's API key and only see that team's prompts, datasets and runs.
+
+**Prompts.**
+- **Immutable versions:** a prompt is a named list of versions that never change once created. Each version holds `messages` with `{{variable}}` placeholders, plus an optional default `model` and `parameters` (`temperature`, `max_tokens`, `response_format`, `tools` and similar).
+- **Live version:** exactly one version is live at a time. The first version goes live by itself, and later versions only go live when someone promotes them.
+- **Audit trail:** every promotion records the from and to versions, the reason, the eval run it was based on, and the key that did it. `GET /api/prompts/{name}` shows this history, so it's always clear which version is live and why.
+
+```bash
+# create v1 (goes live) and v2 (doesn't)
+curl -XPOST localhost:8000/api/prompts/refund-triage/versions -H "Authorization: Bearer $KEY" \
+  -d '{"messages":[{"role":"system","content":"..."},{"role":"user","content":"Order {{order_id}}: {{complaint}}"}],
+       "parameters":{"temperature":0}}'
+# promote, or roll back, without a deploy
+curl -XPOST localhost:8000/api/prompts/refund-triage/promote -H "Authorization: Bearer $KEY" \
+  -d '{"version":2,"reason":"eval winner","eval_run_id":"..."}'
+```
+
+**Using a prompt in a call.** Any normal chat request can name a prompt:
+
+```json
+{"model": "auto", "prompt": {"name": "refund-triage", "variables": {"order_id": "ORD-1", "complaint": "cold"}}}
+```
+
+- **Version:** the live version is used unless `"version": N` pins one.
+- **Rendering and defaults:** the template is rendered and placed before any `messages` the caller sends. The version's model applies when `model` is `auto`. The version's parameters apply unless the request sets them.
+- **Visible in responses:** the response header `x-tomato-prompt: refund-triage@2` and the trace record the version that was used.
+- **Errors:** a missing variable returns `400 invalid_prompt`. An unknown prompt or version returns `404 prompt_not_found`.
+- **Short form:** `"prompt": "refund-triage", "prompt_variables": {...}` also works.
+- **Speed:** a promotion takes effect on the next request in the same process, because the in-process cache is cleared, and within `PROMPT_CACHE_TTL_S` (5 s) on other instances. Live-version lookups are cached, so prompts add no database query to most requests.
+
+**Evals.**
+1. `POST /api/datasets` takes `{"name", "cases": [{"variables", "expected"}]}`. Datasets are immutable, so a re-run always measures the same thing.
+2. `POST /api/evals` takes `{"prompt", "versions": [1, 2], "models": ["m1", "m2"], "dataset", "scorer"}`. The run is queued and the response returns immediately.
+3. The **eval worker** claims the run with a compare-and-set update, so two workers never take the same run. It then runs every case × version × model combination with limited concurrency (`EVAL_CONCURRENCY`).
+4. `GET /api/evals/{id}` returns the comparison report. There is one row per version and model, with accuracy, p50 and p95 latency, total and average ₹ cost, average tokens and errors. Rows are ranked by accuracy, then cost, then p95. The `recommendation` is the top row, and per-case results link to their trace ids.
+
+**How the eval worker runs calls.**
+- **Through the gateway:** each eval call is a real `/v1/chat/completions` request, made in-process with a key that exists only in memory. Guardrails, budgets, accounting and tracing all apply. Traces are grouped under `X-Tomato-Session: eval:<run id>`.
+- **No fallback:** eval calls send `X-Tomato-Fallback: off`, so a failing model is recorded as an error instead of being quietly answered by another model. Any client can use that header.
+- **Free-tier limits:** a 429 is retried after `Retry-After` instead of being scored as a wrong answer.
+- **Crash recovery:** results are saved per call, and the worker sends a heartbeat. If a worker dies, a run with no heartbeat for `EVAL_STALE_AFTER_S` is claimed again and resumes with only the calls that are still missing.
+- **Where the worker runs:** inside the gateway process by default, or as its own process with `python -m app.evals`.
+
+**Scorers.**
+
+| Scorer | Rule |
+|---|---|
+| `exact` | Equal after trimming spaces and ignoring case |
+| `contains` | Expected text appears in the output |
+| `regex` | Output matches the pattern |
+| `json_fields` | Output parsed as JSON. Partial credit per expected field. |
+| `auto` | `json_fields` when the expected value is an object, otherwise `contains` |

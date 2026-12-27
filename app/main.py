@@ -15,7 +15,9 @@ from app.db import init_db
 from app.guardrails import install_log_redaction
 from app.limits import Limits, MemoryLimits, RedisLimits
 from app.providers.registry import build_registry
-from app.routers import chat, eval_hooks, observability
+from app.evals import EvalWorker
+from app.prompts import PromptCache
+from app.routers import chat, eval_hooks, observability, prompts
 from app.tasks import drain
 from app.trace_worker import TraceWorker
 from app.tracing import MemoryQueue, RedisStreamQueue
@@ -61,7 +63,16 @@ async def lifespan(app: FastAPI):
     app.state.trace_worker = TraceWorker(worker_queue) if settings.trace_worker_inprocess else None
     worker_task = (asyncio.create_task(app.state.trace_worker.run())
                    if app.state.trace_worker and settings.trace_worker_autostart else None)
+
+    app.state.prompt_cache = PromptCache(settings.prompt_cache_ttl_s)
+    app.state.eval_worker = EvalWorker(app, settings) if settings.eval_worker_inprocess else None
+    eval_task = (asyncio.create_task(app.state.eval_worker.run())
+                 if app.state.eval_worker and settings.eval_worker_autostart else None)
     yield
+    if eval_task:
+        app.state.eval_worker.stop()
+        eval_task.cancel()
+        await asyncio.gather(eval_task, return_exceptions=True)
     await drain()
     if worker_task:
         app.state.trace_worker.stop()
@@ -77,6 +88,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
 app.include_router(chat.router)
 app.include_router(observability.router)
+app.include_router(prompts.router)
 if get_settings().eval_hooks_enabled:
     app.include_router(eval_hooks.router)
 

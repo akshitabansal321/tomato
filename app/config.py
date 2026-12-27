@@ -47,6 +47,14 @@ class Settings(BaseSettings):
     trace_worker_autostart: bool = True   # tests drive the worker by hand
     admin_token: str = ""                 # protects dashboard and trace APIs when set
 
+    # Prompt registry and evals (M6)
+    prompt_cache_ttl_s: float = 5.0       # how fast other instances see a promotion
+    eval_worker_inprocess: bool = True    # false when running `python -m app.evals` separately
+    eval_worker_autostart: bool = True    # tests drive the worker by hand
+    eval_concurrency: int = 2             # parallel eval calls; free tiers allow ~10-30 RPM
+    eval_poll_s: float = 2.0
+    eval_stale_after_s: float = 300.0     # a running eval with no heartbeat this long is re-claimed
+
     # Guardrails (M5)
     pii_redaction: bool = True
 

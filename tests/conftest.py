@@ -12,6 +12,7 @@ os.environ.update({
     "OPENROUTER_API_KEY": "",
     "STATE_BACKEND": "memory",
     "TRACE_WORKER_AUTOSTART": "false",
+    "EVAL_WORKER_AUTOSTART": "false",
     "BACKOFF_BASE_MS": "1",
     "BACKOFF_CAP_MS": "5",
 })

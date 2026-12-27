@@ -15,6 +15,7 @@ from app.executor import execute
 from app.guardrails import (find_blocked_topic, output_schema, redact_body,
                             repair_messages, validate_output)
 from app.limits import INR_EXCEEDED, RPM_EXCEEDED, Decision
+from app.prompts import PromptError, apply_prompt, parse_prompt_reference
 from app.providers.base import Provider, ProviderError
 from app.routing import candidates, parse_chaos
 from app.tasks import spawn
@@ -66,6 +67,26 @@ def _limit_error(decision: Decision, principal: Principal, headers: dict):
     return openai_error(429, message, "budget_exceeded", "insufficient_quota", headers=headers)
 
 
+async def _apply_prompt_reference(app_state, principal: Principal, body: dict, trace: TraceCtx,
+                                  base_headers: dict) -> dict:
+    try:
+        reference = parse_prompt_reference(body)
+        if reference is None:
+            return body
+        prompt_name, requested_version, variables = reference
+        resolved = await app_state.prompt_cache.resolve(principal.team_id, prompt_name, requested_version)
+        if resolved is None:
+            version_text = f" version {requested_version}" if requested_version is not None else " (no live version)"
+            raise openai_error(404, f"Prompt '{prompt_name}'{version_text} not found for this team.",
+                               "prompt_not_found", headers=base_headers)
+        applied_body = apply_prompt(body, resolved, variables)
+    except PromptError as error:
+        raise openai_error(400, str(error), "invalid_prompt", headers=base_headers)
+    trace.set(prompt_name=resolved.name, prompt_version=resolved.version)
+    base_headers["x-tomato-prompt"] = f"{resolved.name}@{resolved.version}"
+    return applied_body
+
+
 def _complete_call(timeout_s: float):
     async def call(provider: Provider, body: dict) -> dict:
         try:
@@ -101,6 +122,7 @@ async def chat_completions(
     principal: Principal = Depends(require_principal),
     x_tomato_chaos: str | None = Header(default=None),
     x_tomato_session: str | None = Header(default=None),
+    x_tomato_fallback: str | None = Header(default=None),
 ):
     """Thin wrapper: every outcome, including errors, produces exactly one trace."""
     started = time.perf_counter()
@@ -109,7 +131,8 @@ async def chat_completions(
     if x_tomato_session:
         trace.set(agent_session=x_tomato_session[:80])
     try:
-        response = await _handle(request, principal, x_tomato_chaos, request_id, trace)
+        allow_fallback = (x_tomato_fallback or "").lower() not in ("off", "false", "0")
+        response = await _handle(request, principal, x_tomato_chaos, request_id, trace, allow_fallback)
     except HTTPException as error:
         detail = error.detail if isinstance(error.detail, dict) else {}
         trace.set(status=error.status_code, error_code=(detail.get("error") or {}).get("code"))
@@ -127,20 +150,23 @@ async def chat_completions(
 
 
 async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | None,
-                  request_id: str, trace: TraceCtx):
+                  request_id: str, trace: TraceCtx, allow_fallback: bool = True):
     try:
         body = await request.json()
     except ValueError:
         raise openai_error(400, "Request body must be JSON.", "invalid_json")
     if not isinstance(body, dict):
         raise openai_error(400, "Request body must be a JSON object.", "invalid_json")
-    _validate(body)
-    trace.set(requested_model=str(body.get("model"))[:120] if body.get("model") else None,
-              stream=bool(body.get("stream")))
 
     app_state = request.app.state
     settings = app_state.settings
     base_headers = {"x-request-id": request_id}
+
+    # Prompt registry: {"prompt": {"name", "version"?, "variables"}} renders the live (or pinned) version
+    body = await _apply_prompt_reference(app_state, principal, body, trace, base_headers)
+    _validate(body)
+    trace.set(requested_model=str(body.get("model"))[:120] if body.get("model") else None,
+              stream=bool(body.get("stream")))
 
     # Guardrail 1: blocked topics. Checked on the original text, before anything is spent.
     topic = find_blocked_topic(body, principal.blocked_topics)
@@ -160,6 +186,9 @@ async def _handle(request: Request, principal: Principal, x_tomato_chaos: str | 
     candidate_models = candidates(app_state.registry, body.get("model"), principal.routing_policy)
     if not candidate_models:
         raise openai_error(503, "No providers configured.", "no_providers", headers=base_headers)
+    if not allow_fallback:
+        # X-Tomato-Fallback: off pins the first candidate (evals compare exact models)
+        candidate_models = candidate_models[:1]
     chaos = parse_chaos(x_tomato_chaos)
     schema = output_schema(body)
     stream = bool(body.get("stream"))

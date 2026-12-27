@@ -49,6 +49,8 @@ class TraceRecord:
     pii: dict = field(default_factory=dict)
     schema_state: str | None = None
     agent_session: str | None = None
+    prompt_name: str | None = None
+    prompt_version: int | None = None
     request_preview: str | None = None
     response_preview: str | None = None
 
