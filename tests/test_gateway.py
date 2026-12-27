@@ -102,8 +102,8 @@ async def test_bad_request(client, api_key):
     assert r.json()["error"]["type"] == "invalid_request_error"
 
 
-async def test_chaos_header_fails_provider(client, api_key):
-    # M1 has no fallback yet, so a forced failure surfaces as 502. M2 turns this into a success.
+async def test_chaos_header_falls_back(client, api_key):
     r = await client.post("/v1/chat/completions", headers={**auth(api_key), "X-Tomato-Chaos": "fail-provider=mock"},
                           json={"model": "mock-fast", "messages": [{"role": "user", "content": "hi"}]})
-    assert r.status_code == 502
+    assert r.status_code == 200
+    assert r.headers["x-tomato-provider"] == "mock-b"

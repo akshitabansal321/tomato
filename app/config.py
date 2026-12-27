@@ -29,6 +29,19 @@ class Settings(BaseSettings):
     default_rpm: int = 60
     auth_cache_ttl_s: float = 30.0
 
+    # Resilience (M2)
+    retries_per_candidate: int = 1        # extra attempts on the same model for 5xx/timeouts
+    backoff_base_ms: int = 100
+    backoff_cap_ms: int = 1000
+    max_attempts: int = 6                 # across all candidates
+    request_deadline_s: float = 60.0      # stop trying new candidates after this
+    first_token_timeout_s: float = 15.0   # streaming: time allowed to get the first chunk
+    breaker_backend: str = "redis"        # redis | memory
+    breaker_threshold: int = 3
+    breaker_cooldown_s: float = 30.0
+    breaker_window_s: float = 60.0
+    breaker_probe_ttl_s: float = 10.0
+
 
 @lru_cache
 def get_settings() -> Settings:

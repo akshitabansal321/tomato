@@ -10,6 +10,9 @@ os.environ.update({
     "GROQ_API_KEY": "",
     "GEMINI_API_KEY": "",
     "OPENROUTER_API_KEY": "",
+    "BREAKER_BACKEND": "memory",
+    "BACKOFF_BASE_MS": "1",
+    "BACKOFF_CAP_MS": "5",
 })
 
 import httpx  # noqa: E402

@@ -7,7 +7,8 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | Milestone | Scope | State |
 |---|---|---|
 | 1 | M1 gateway: chat completions, SSE streaming, tool calls, per-team keys, eval test hooks | Done |
-| 2 | M2 routing policies, retries with backoff, fallback, circuit breaker, chaos header | Next |
+| 2 | M2 routing policies, retries with backoff, fallback, circuit breaker, chaos header | Done |
+| 3 | M3 budgets (tokens and ₹), per-key RPM, usage accounting | Next |
 
 ## Run locally (no Docker needed)
 
@@ -19,6 +20,8 @@ cp .env.example .env          # add GROQ_API_KEY / GEMINI_API_KEY when you have 
 ```
 
 Check it with the OpenAI SDK: `.venv/bin/python -m scripts.smoke`
+Chaos check (fails each provider in turn): `.venv/bin/python -m scripts.chaos`
+Breaker state: `curl localhost:8000/healthz`
 Run tests: `.venv/bin/pytest -q`
 After adding real keys, see which model ids your account has: `.venv/bin/python -m scripts.list_models`
 
@@ -68,3 +71,36 @@ tests/
 - **Hot path:** auth (cached in memory for 30 s, so no DB hit per request), then candidate selection, then the provider call. Nothing else blocks the request.
 - **Streaming and fallback:** the gateway reads the first upstream chunk before it sends any byte to the client. A provider that fails at connect time or on its first chunk can still be swapped out (M2). After the first byte, errors are sent in-band as an SSE `error` event.
 - **Keys:** only the SHA-256 hash is stored. The plaintext key is returned once, at creation.
+
+## Routing and resilience (M2)
+
+Code: `app/executor.py`, `app/breaker.py`.
+
+**Candidate order.** A known `model` goes first, followed by the rest in team-policy order. `auto` or any unknown name uses policy order only. Providers whose breaker is open go to the end of the list as a last resort. If every breaker is open, the gateway still tries them rather than failing outright.
+
+**What each failure does.**
+
+| Upstream result | Retry same model | Fall back | Counts toward breaker |
+|---|---|---|---|
+| 5xx, timeout, no first token in time | yes, once, with jittered exponential backoff | yes | yes |
+| 429 | no, a rate limit won't clear in milliseconds | yes | yes |
+| 401 / 403 (bad provider key) | no | yes, and skips that provider's other models | yes |
+| 404 (unknown model) | no | yes | no, it's one model, not the provider |
+| 400 / 422 | no | no, returned to the caller | no |
+| `X-Tomato-Chaos: fail-provider=X` | no | yes | **no** |
+
+Chaos failures don't count toward the breaker. Otherwise a grader's chaos test would open the breaker for every other team's real traffic.
+
+Caps: at most `MAX_ATTEMPTS` (6) attempts per request and `REQUEST_DEADLINE_S` (60 s) in total. If every candidate fails, the gateway returns 503 `all_providers_failed`, or 429 with `Retry-After` if every attempt was rate limited. The error message lists each attempt.
+
+**Circuit breaker, one per provider.**
+- *Closed → open:* after `BREAKER_THRESHOLD` (3) failures within `BREAKER_WINDOW_S` (60 s). A success resets the count.
+- *Open:* the provider is skipped for `BREAKER_COOLDOWN_S` (30 s).
+- *Half-open:* after the cooldown, one request takes the probe lock (Redis `SET NX EX`) and is let through. Other requests keep skipping the provider.
+- *Probe succeeds → closed. Probe fails → open* for another cooldown.
+
+State lives in Redis, so every gateway instance shares it. On the hot path, the check is one `MGET` for all providers and makes no writes while things are healthy. Redis calls time out after 250 ms. On any Redis error, the breaker drops to in-process memory, so a Redis outage can't fail requests.
+
+**Streaming.** The gateway waits for the first upstream chunk (`FIRST_TOKEN_TIMEOUT_S`, 15 s) before it sends anything. Until then, failures fall back with nothing visible to the client. Once bytes have been sent, a failure is reported in-band as an SSE `error` event followed by `[DONE]`, and it counts toward the breaker. That point is where fallback ends on the hot path.
+
+Response headers: `x-tomato-provider`, `x-tomato-model`, `x-tomato-attempts`, `x-tomato-fallback`, `x-request-id`.

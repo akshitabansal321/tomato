@@ -1,14 +1,25 @@
+import logging
 from contextlib import asynccontextmanager
 
 import httpx
+import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.config import get_settings
+from app.breaker import CircuitBreaker, FailoverStore, MemoryStore, RedisStore
+from app.config import Settings, get_settings
 from app.db import init_db
 from app.providers.registry import build_registry
 from app.routers import chat, eval_hooks
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+
+def build_breaker(s: Settings, redis) -> CircuitBreaker:
+    store = FailoverStore(RedisStore(redis), MemoryStore()) if redis is not None else MemoryStore()
+    return CircuitBreaker(store, s.breaker_threshold, s.breaker_cooldown_s,
+                          s.breaker_window_s, s.breaker_probe_ttl_s)
 
 
 @asynccontextmanager
@@ -19,9 +30,17 @@ async def lifespan(app: FastAPI):
         timeout=httpx.Timeout(s.upstream_timeout_s, connect=5.0),
         limits=httpx.Limits(max_connections=200, max_keepalive_connections=50),
     )
+    # Short socket timeouts: a slow Redis must not stall the hot path
+    redis = (aioredis.from_url(s.redis_url, socket_timeout=0.25, socket_connect_timeout=0.25)
+             if s.breaker_backend == "redis" else None)
+    app.state.settings = s
+    app.state.redis = redis
     app.state.registry = build_registry(s, client)
+    app.state.breaker = build_breaker(s, redis)
     yield
     await client.aclose()
+    if redis is not None:
+        await redis.aclose()
 
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
@@ -45,4 +64,6 @@ async def validation_error(_: Request, exc: RequestValidationError):
 
 @app.get("/healthz")
 async def healthz(request: Request):
-    return {"ok": True, "providers": request.app.state.registry.names()}
+    st = request.app.state
+    names = st.registry.names()
+    return {"ok": True, "providers": names, "breakers": await st.breaker.status(names)}

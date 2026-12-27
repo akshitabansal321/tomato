@@ -1,18 +1,20 @@
 """POST /v1/chat/completions: the hot path."""
+import asyncio
 import json
-import time
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.auth import Principal, require_principal
-from app.catalog import ModelInfo
 from app.errors import openai_error
-from app.providers.base import ProviderError
+from app.executor import execute
+from app.providers.base import Provider, ProviderError
 from app.routing import candidates, parse_chaos
 
 router = APIRouter()
+log = logging.getLogger("tomato.chat")
 
 
 def _validate(body: dict) -> None:
@@ -29,6 +31,35 @@ def _sse(obj: dict | str) -> bytes:
     return f"data: {data}\n\n".encode()
 
 
+def _complete_call(timeout_s: float):
+    async def call(provider: Provider, body: dict) -> dict:
+        try:
+            return await asyncio.wait_for(provider.complete(body), timeout_s)
+        except asyncio.TimeoutError:
+            raise ProviderError(504, f"{provider.name} timed out after {timeout_s}s")
+    return call
+
+
+def _stream_call(first_token_timeout_s: float):
+    """Opens the upstream stream and waits for the first chunk. Failing here is still
+    recoverable because nothing has been sent to the client yet."""
+    async def call(provider: Provider, body: dict):
+        agen = provider.stream(body)
+        try:
+            first = await asyncio.wait_for(agen.__anext__(), first_token_timeout_s)
+        except StopAsyncIteration:
+            await agen.aclose()
+            raise ProviderError(502, f"{provider.name} returned an empty stream")
+        except asyncio.TimeoutError:
+            await agen.aclose()
+            raise ProviderError(504, f"{provider.name}: no first token in {first_token_timeout_s}s")
+        except BaseException:
+            await agen.aclose()
+            raise
+        return first, agen
+    return call
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -43,39 +74,35 @@ async def chat_completions(
         raise openai_error(400, "Request body must be a JSON object.", "invalid_json")
     _validate(body)
 
-    reg = request.app.state.registry
-    chaos = parse_chaos(x_tomato_chaos)
+    st = request.app.state
+    s = st.settings
     request_id = "req_" + uuid.uuid4().hex[:16]
-    cands = candidates(reg, body.get("model"), principal.routing_policy)
+    cands = candidates(st.registry, body.get("model"), principal.routing_policy)
     if not cands:
         raise openai_error(503, "No providers configured.", "no_providers")
-
-    # M1: single attempt. M2 replaces this with retries, fallback and a circuit breaker.
-    target: ModelInfo = cands[0]
-    provider = reg.providers[target.provider]
-    upstream_body = {**body, "model": target.model}
-    headers = {"x-request-id": request_id, "x-tomato-provider": target.provider,
-               "x-tomato-model": target.model}
-    started = time.perf_counter()
+    stream = bool(body.get("stream"))
+    call = _stream_call(s.first_token_timeout_s) if stream else _complete_call(s.upstream_timeout_s)
 
     try:
-        if target.provider in chaos:
-            raise ProviderError(503, f"chaos: {target.provider} forced to fail")
+        result, target, attempts, breaker_state = await execute(
+            st.registry, st.breaker, s, cands, parse_chaos(x_tomato_chaos), body, call)
+    except Exception as e:
+        if hasattr(e, "headers"):
+            e.headers = {**(e.headers or {}), "x-request-id": request_id}
+        raise
 
-        if not body.get("stream"):
-            resp = await provider.complete(upstream_body)
-            headers["x-tomato-upstream-ms"] = str(int((time.perf_counter() - started) * 1000))
-            return JSONResponse(resp, headers=headers)
+    # Read by tracing (M7)
+    request.state.route = {"request_id": request_id, "provider": target.provider, "model": target.model,
+                           "attempts": [a.as_dict() for a in attempts],
+                           "fallback": target.model != cands[0].model or len(attempts) > 1}
+    headers = {"x-request-id": request_id, "x-tomato-provider": target.provider,
+               "x-tomato-model": target.model, "x-tomato-attempts": str(len(attempts)),
+               "x-tomato-fallback": str(request.state.route["fallback"]).lower()}
 
-        agen = provider.stream(upstream_body)
-        first = await agen.__anext__()  # errors here happen before any byte is sent
-    except ProviderError as e:
-        raise openai_error(e.status if e.status in (429, 504) else 502,
-                           f"Upstream {target.provider} failed: {e.message}", "upstream_error",
-                           headers={"x-request-id": request_id})
-    except StopAsyncIteration:
-        raise openai_error(502, f"Upstream {target.provider} returned an empty stream.", "upstream_error")
+    if not stream:
+        return JSONResponse(result, headers=headers)
 
+    first, agen = result
     want_usage = bool((body.get("stream_options") or {}).get("include_usage"))
 
     async def relay():
@@ -92,9 +119,12 @@ async def chat_completions(
                 chunk = await agen.__anext__()
         except StopAsyncIteration:
             pass
-        except ProviderError as e:
-            # Bytes already sent: report the failure in-band, OpenAI style
-            yield _sse({"error": {"message": e.message, "type": "api_error", "code": "upstream_error"}})
+        except Exception as e:
+            # Bytes already sent, so no fallback is possible. Report in-band, OpenAI style.
+            msg = e.message if isinstance(e, ProviderError) else f"{type(e).__name__}: {e}"
+            log.warning("%s mid-stream failure on %s: %s", request_id, target.provider, msg)
+            await st.breaker.on_failure(target.provider, breaker_state)
+            yield _sse({"error": {"message": msg, "type": "api_error", "code": "upstream_error"}})
         finally:
             await agen.aclose()
         # `usage` feeds budget accounting (M3) and traces (M7)
