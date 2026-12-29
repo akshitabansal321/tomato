@@ -16,7 +16,7 @@ An OpenAI-compatible LLM gateway with routing, fallbacks, budgets, caching, guar
 | 5 | M7 async trace pipeline, metrics API, dashboard | Done |
 | 6 | M6 prompt registry, eval datasets, background eval runner, promotion | Done |
 | 7 | M4 semantic cache, M8 refund agent | Done |
-| 8 | Deployment files (Dockerfile, render.yaml), deployment verification script | Done, not yet deployed |
+| 8 | Deployment files (Dockerfile, render.yaml), deployment verification script | Done |
 | 9 | MCP server (natural language queries over the platform) | Done |
 | 10 | Load test (G2), admin UI (G1), G3 shadow traffic | Next |
 
